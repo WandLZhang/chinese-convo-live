@@ -265,9 +265,26 @@ const APPS: Record<string, string> = {
   email: 'Email',
 }
 
-/** What a sentence was built from: the message as written, or an older entry's one-line summary. */
+/** What a sentence was built from: a topic's messages, one message as written, or an older one-line summary. */
 function ContextSource({ entry }: { entry: ContextEntry }) {
   if (!entry.quote) return <span className="context-text">{entry.text}</span>
+  if (entry.messages?.length) {
+    const last = entry.messages[entry.messages.length - 1].sentAt
+    const when = last?.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+    const where = entry.chat ?? (entry.partner ? `with ${entry.partner}` : null)
+    const meta = [where, APPS[entry.source] ?? entry.source, when].filter(Boolean).join(' · ')
+    return (
+      <>
+        {entry.title && <span className="context-title">{entry.title}</span>}
+        <span className="context-meta">{meta}</span>
+        {entry.messages.map((m, i) => (
+          <span key={i} className="context-line">
+            <span className="context-who">{m.sender === 'me' ? 'You' : m.sender}:</span> {m.text}
+          </span>
+        ))}
+      </>
+    )
+  }
   const when = entry.sentAt?.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
   const mine = entry.sender === 'me'
   const where = entry.chat ?? (mine && entry.to ? `to ${entry.to}` : null)

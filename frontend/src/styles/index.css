@@ -433,6 +433,25 @@ body {
   font-style: italic;
   color: var(--text-secondary);
 }
+/* A topic: its title, where and when, then each message as written. */
+.context-title {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: 1px;
+}
+.context-line {
+  display: block;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin-top: 2px;
+}
+.context-who {
+  font-weight: 600;
+}
 /* A quoted Signal message: sender · chat · date, then the words as written. */
 .context-meta {
   display: block;

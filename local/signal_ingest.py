@@ -1,14 +1,17 @@
 #!/opt/venv/bin/python
 """
-Signal ingestion (runs on the convo-live-signal VM, hourly via cron).
+Signal ingestion (runs on the convo-live-signal VM, hourly via cron), and the topic grouping that the
+workstation feed for the other apps imports.
 
-`signal-cli receive` -> LLM_MODEL screens each message first, both incoming ones and the ones the
-owner sends from their phone (sync messages, sender "me"): keep it only if it has enough content to
-talk about, and never if it holds credentials, codes or account numbers (a digit backstop runs after
-it) or anything personally sensitive: health, intimate life, family conflict, money, legal trouble,
-grief, or something said in confidence. A kept message is stored as written in Firestore `context_entries` (source="signal", doc id from
-the Signal timestamp) with its sender, recipient, chat, date, the message it replies to and a shared
-link's preview. An edit updates the stored copy; a sender's delete-for-everyone deletes it.
+`signal-cli receive` -> the run's messages are grouped by conversation: one group, or one person, with the
+owner's own messages from their phone (sync messages, sender "me") alongside the incoming ones. One LLM_MODEL
+call per conversation sorts the new messages into topics. A topic is kept only if, taken as a whole, it has
+something to talk about. A topic whose subject is sensitive (health, intimate life, family conflict, money,
+legal trouble, grief, confidences, credentials) is dropped whole, a single sensitive message is dropped from its
+topic, and a digit backstop runs after the model. A kept topic is one Firestore `context_entries` doc with a
+title, a summary and its latest messages as written, each with sender, time, the message it replies to and a
+shared link. New messages that continue a conversation's open topic (its last message under 12 hours earlier)
+join it. An edit updates the stored copy; a sender's delete-for-everyone removes it.
 A Firestore TTL policy deletes every entry 30 days after `createdAt` (scripts/setup_infra.sh).
 Uses the VM's attached SA (convo-live-signal: datastore.user + aiplatform.user).
 """
@@ -34,22 +37,12 @@ LLM_MODEL = "google/gemini-3.5-flash-lite"
 LLM_URL = (f"https://aiplatform.googleapis.com/v1/projects/{PROJECT}"
             "/locations/global/endpoints/openapi/chat/completions")
 db = firestore.Client(project=PROJECT)
+UTC = datetime.timezone.utc
+TOPIC_OPEN = datetime.timedelta(hours=12)  # a topic takes new messages until its conversation is quiet this long
+TOPIC_MESSAGES = 15                        # a topic keeps its latest messages
+REFS_KEPT = 300                            # message ids remembered per topic, so a re-run never adds one twice
 
-SCREEN_SYS = (
-    "You screen one message that reached the user, or one the user sent (sender \"me\"): a Signal, "
-    "WhatsApp, Messenger or text message, a Google Chat message, or an email. A language-learning app "
-    "turns each message you keep into a conversation prompt, such as asking the user about what was "
-    "said, so keep only messages with enough content to talk about.\n"
-    "Keep it when a friend could ask a specific follow-up question about it: news about the sender or "
-    "someone they know, a plan or an event, a trip, an opinion, a story, a question with real substance, "
-    "an article, newsletter or announcement with something in it to talk about, or a shared link whose "
-    "title or description says what it's about. Where it came from doesn't matter: anything that reached "
-    "the user counts, newsletters and a business's mail included, as long as it isn't sensitive.\n"
-    "Drop it when it's a greeting, thanks or congratulations with no detail; an acknowledgment such as "
-    "ok, lol, yes or an emoji; logistics with no story, such as on my way or call me; a bare link with "
-    "no title; or a fragment you can't follow without more of the chat.\n"
-    "Always drop it, set sensitive to true and name the kind, when the message, the message it replies "
-    "to or the link holds any of these:\n"
+SENSITIVE_KINDS = (
     "- credential: a password, passcode, PIN, 2FA or one-time code, credential or API key; a financial "
     "account, card, routing or CVV number; an SSN, national ID, passport or driver's license number; or "
     "a full home address.\n"
@@ -63,20 +56,43 @@ SCREEN_SYS = (
     "- grief: a death, a funeral or someone's grief.\n"
     "- confidential: anything said in confidence; work matters that aren't public; a job search, "
     "application, interview or offer of the user or someone they know (news about jobs in general is "
-    "fine).\n"
-    "Everyday news, plans, trips, opinions, jokes and stories stay eligible.\n"
-    "Input fields: source (the app), sender (who sent it; \"me\" is the user), to (who got a direct "
-    "message the user sent), chat (the group's name, \"Note to Self\", or null for a direct message), "
-    "text (the message; an email's subject is its first line), replyTo (the message it answers; author "
-    "\"me\" is the user), link (a shared link's preview), preview (true when text is only a chat-list "
-    "preview: it may be cut off, sender is unknown, and chat is the conversation's name). \"@me\" in a "
+    "fine).\n")
+
+TOPIC_SYS = (
+    "You sort the new messages from one conversation into topics for a language-learning app, which turns "
+    "each kept topic into a conversation prompt, such as asking the user about what was said. The "
+    "conversation is a chat, an email thread, or the chat-list previews of one conversation.\n"
+    "Input: source (the app: signal, whatsapp, messenger, messages, google_chat or email); chat (the group's "
+    "name, or null for a conversation with one person); conversation (only for previews: the conversation's "
+    "name); open_topic (the topic this conversation was on in the last 12 hours, with its title and latest "
+    "messages; null if none); messages (the new messages in order, each with i, its index; sender, where "
+    "\"me\" is the user; to; text, where an email's subject is its first line; replyTo; link; preview, true "
+    "when text is only a chat-list preview that may be cut off and whose sender isn't known). \"@me\" in a "
     "text is the user.\n"
-    'Return only a JSON object: {"keep": true or false, "sensitive": true or false, "kind": "the sensitive '
-    'kind above, or empty", "reason": "why, in '
-    '12 words or fewer", "summary": "if kept, one English sentence of 20 words or fewer naming who said '
-    'or did what, calling the user \'the user\'; otherwise empty", "sender": "only when preview is true: '
-    'who wrote the text, \\"me\\" for the user (a line starting You:), else the name shown, else the '
-    'conversation\'s name"}')
+    "1. Group the new messages into topics. Messages about one subject belong together even when each is "
+    "short, like a question and its answer. A message that continues open_topic's subject goes in a topic "
+    "with continues_open true.\n"
+    "2. Keep a topic when, taken as a whole, a friend could ask a specific follow-up question about it: news "
+    "about someone, a plan or an event, a trip, an opinion, a story, a question with real substance, or an "
+    "article, newsletter or announcement with something in it to talk about. Where it came from doesn't "
+    "matter: anything that reached the user counts, newsletters and a business's mail included, as long as "
+    "it isn't sensitive. Don't keep a topic that holds only greetings, thanks, acknowledgments, emoji or "
+    "logistics with no story. Messages that continue open_topic need no more content than that.\n"
+    "3. Set a topic's sensitive to true, with its kind, when its subject is one of the kinds below. When only "
+    "some of its messages hold one, list those messages in sensitive_messages with their kind instead:\n"
+    + SENSITIVE_KINDS +
+    "Everyday news, plans, trips, opinions, jokes and stories stay eligible.\n"
+    "4. For each kept topic, write a title of 6 words or fewer and a summary: one English sentence of 25 "
+    "words or fewer naming who said or did what, calling the user 'the user'. A topic that continues "
+    "open_topic gets a title and summary for the whole topic.\n"
+    "5. For each preview message, work out who wrote it: \"me\" for the user (a line starting You:), else "
+    "the name shown, else the conversation's name. Put it in senders. For previews, also say whether the "
+    "conversation is a group (is_group).\n"
+    'Return only a JSON object: {"topics": [{"messages": [indexes], "continues_open": true or false, '
+    '"keep": true or false, "sensitive": true or false, "kind": "a kind above, or empty", "title": "...", '
+    '"summary": "...", "reason": "why, in 12 words or fewer"}], "sensitive_messages": [{"i": index, '
+    '"kind": "..."}], "senders": {"index": "name"}, "is_group": true or false}. Every new message appears '
+    'in one topic or in sensitive_messages.')
 
 
 def _token():
@@ -84,20 +100,30 @@ def _token():
     return _creds.token
 
 
-def screen(item):
-    """LLM_MODEL's verdict on one message: {keep, sensitive, reason, summary}."""
-    r = requests.post(LLM_URL, timeout=60,
+def _llm_json(system, payload, max_tokens):
+    r = requests.post(LLM_URL, timeout=120,
         headers={"Authorization": f"Bearer {_token()}", "Content-Type": "application/json"},
-        json={"model": LLM_MODEL, "temperature": 0, "max_tokens": 300,
+        json={"model": LLM_MODEL, "temperature": 0, "max_tokens": max_tokens,
               "response_format": {"type": "json_object"},
-              "messages": [{"role": "system", "content": SCREEN_SYS},
-                           {"role": "user", "content": json.dumps(item, ensure_ascii=False)}]})
+              "messages": [{"role": "system", "content": system},
+                           {"role": "user", "content": json.dumps(payload, ensure_ascii=False, default=str)}]})
     if r.status_code != 200:
         raise RuntimeError(f"{LLM_MODEL} returned {r.status_code}: {r.text}")
     content = r.json()["choices"][0]["message"].get("content")
     if not content:
         raise RuntimeError(f"{LLM_MODEL} returned no content: {r.text}")
     return json.loads(content)
+
+
+def split_topics(source, chat, open_topic, items, conversation=None):
+    """LLM_MODEL's grouping of one conversation's new messages into topics (see TOPIC_SYS)."""
+    payload = {"source": source, "chat": chat, "open_topic": open_topic,
+               **({"conversation": conversation} if conversation else {}),
+               "messages": [{"i": i, "sender": it["sender"], "to": it.get("to"), "text": it["text"],
+                             "replyTo": it.get("replyTo"), "link": it.get("link"),
+                             **({"preview": True} if it.get("preview") else {})}
+                            for i, it in enumerate(items)]}
+    return _llm_json(TOPIC_SYS, payload, 2000)
 
 
 def _looks_sensitive(text):
@@ -121,11 +147,199 @@ def _looks_sensitive(text):
 
 def _scannable(item):
     """Every stored text field, with link tokens left out: a URL's long post ID isn't an account number."""
-    parts = [item["text"], (item["replyTo"] or {}).get("text") or "",
-             (item["link"] or {}).get("title") or "", (item["link"] or {}).get("description") or ""]
+    parts = [item["text"], (item.get("replyTo") or {}).get("text") or "",
+             (item.get("link") or {}).get("title") or "", (item.get("link") or {}).get("description") or ""]
     words = " ".join(parts).split()
     return " ".join(w for w in words if "://" not in w)  # a link can sit inside "(...)" or "<...>"
 
+
+def _message(it):
+    """A stored message: the words as written, who sent it, when, and what it answers or shares."""
+    return {"ref": str(it["ref"])[:300], "sender": it["sender"], "to": it.get("to"), "text": it["text"][:2000],
+            "sentAt": it["sentAt"], "replyTo": it.get("replyTo"), "link": it.get("link"),
+            "preview": bool(it.get("preview"))}
+
+
+def _transcript(messages):
+    return "\n".join(f"{m['sender']}: {m['text']}" for m in messages)
+
+
+def _topic_fields(messages, title, summary):
+    """The fields that follow a topic's messages. `quote` and `sender` keep older clients working."""
+    last = messages[-1]
+    return {"messages": messages, "quote": _transcript(messages), "title": title or "",
+            "text": summary or _transcript(messages)[:200], "sender": last["sender"], "to": last.get("to"),
+            "sentAt": last["sentAt"], "lastAt": last["sentAt"],
+            "preview": any(m.get("preview") for m in messages)}
+
+
+def ingest_conversation(source, conv, chat, partner, items, emit, conversation=None):
+    """Sort one conversation's new messages into topics and store the kept ones. Each item holds ref, sentAt
+    (an aware datetime), sender, to, text, replyTo, link and preview. `chat` names a group; `partner` names
+    the one person in a direct conversation. For chat-list previews, pass `conversation` (its name) and the
+    model says which it is. `emit` logs a payload dict; sensitive messages are logged by kind only."""
+    counts = {}
+
+    def count(key, n=1):
+        counts[key] = counts.get(key, 0) + n
+
+    key = f"{source}:{conv}"
+    col = db.collection("context_entries")
+    topics = list(col.where(filter=firestore.FieldFilter("conv", "==", key)).stream())
+    known = {r for d in topics for r in (d.to_dict().get("refs") or [])}
+    items = sorted((it for it in items if str(it["ref"])[:300] not in known), key=lambda it: it["sentAt"])
+    if not items:
+        return counts
+    latest = max(topics, key=lambda d: d.to_dict().get("lastAt") or datetime.datetime.min.replace(tzinfo=UTC),
+                 default=None)
+    open_doc = None
+    if latest is not None and latest.to_dict().get("lastAt") is not None:
+        if items[0]["sentAt"] - latest.to_dict()["lastAt"] <= TOPIC_OPEN:
+            open_doc = latest
+    open_topic = None
+    if open_doc is not None:
+        od = open_doc.to_dict()
+        open_topic = {"title": od.get("title"),
+                      "messages": [{"sender": m["sender"], "text": m["text"]} for m in (od.get("messages") or [])[-6:]]}
+    verdict = split_topics(source, chat, open_topic, items, conversation)
+    if conversation:  # a preview stream: the model says whether it's a group
+        chat, partner = (conversation, None) if verdict.get("is_group") is True else (None, conversation)
+    senders = {str(k): str(v) for k, v in (verdict.get("senders") or {}).items()}
+    placed = set()
+    for x in verdict.get("sensitive_messages") or []:
+        try:
+            i = int(x.get("i"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if 0 <= i < len(items) and i not in placed:
+            placed.add(i)
+            count("sensitive")
+            emit({"source": source, "conv": key, "action": "dropped", "sensitive": True,
+                  "kind": str(x.get("kind") or "")[:20]})
+    for t in verdict.get("topics") or []:
+        idx = []
+        for i in t.get("messages") or []:
+            try:
+                i = int(i)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= i < len(items) and i not in placed:
+                idx.append(i)
+                placed.add(i)
+        if not idx:
+            continue
+        if t.get("sensitive") is True:
+            # Never log a sensitive message, not even inside the model's reason; the kind is enough.
+            count("sensitive", len(idx))
+            emit({"source": source, "conv": key, "action": "dropped", "sensitive": True,
+                  "kind": str(t.get("kind") or "")[:20], "messages": len(idx)})
+            continue
+        msgs = []
+        for i in idx:
+            it = dict(items[i])
+            if it.get("preview"):
+                it["sender"] = senders.get(str(i)) or conversation or "someone"
+            if _looks_sensitive(_scannable(it)):
+                count("sensitive")
+                emit({"source": source, "conv": key, "action": "dropped", "sensitive": True, "backstop": True})
+                continue
+            msgs.append(_message(it))
+        if not msgs:
+            continue
+        title, summary = str(t.get("title") or "")[:80], str(t.get("summary") or "")[:300]
+        if t.get("continues_open") is True and open_doc is not None:
+            od = open_doc.to_dict()
+            merged = ((od.get("messages") or []) + msgs)[-TOPIC_MESSAGES:]
+            refs = ((od.get("refs") or []) + [m["ref"] for m in msgs])[-REFS_KEPT:]
+            fields = _topic_fields(merged, title or od.get("title"), summary or od.get("text"))
+            open_doc.reference.update({**fields, "refs": refs})
+            open_doc = open_doc.reference.get()
+            count("appended", len(msgs))
+            emit({"source": source, "conv": key, "action": "appended", "topic": open_doc.id,
+                  "title": fields["title"], "messages": msgs, "verdict": t})
+        elif t.get("keep") is True:
+            doc = col.document()
+            doc.set({**_topic_fields(msgs[-TOPIC_MESSAGES:], title, summary), "kind": "topic",
+                     "source": source, "conv": key, "chat": chat, "partner": partner,
+                     "refs": [m["ref"] for m in msgs][-REFS_KEPT:], "firstAt": msgs[0]["sentAt"],
+                     "sourceRef": key[:300], "createdAt": firestore.SERVER_TIMESTAMP,
+                     "usedCantoneseAt": None, "usedMandarinAt": None})
+            count("topics")
+            count("kept", len(msgs))
+            emit({"source": source, "conv": key, "action": "new_topic", "topic": doc.id, "title": title,
+                  "chat": chat, "partner": partner, "messages": msgs, "verdict": t})
+        else:
+            count("dropped", len(msgs))
+            emit({"source": source, "conv": key, "action": "dropped", "messages": msgs, "verdict": t})
+    unplaced = len(items) - len(placed)
+    if unplaced:
+        count("unplaced", unplaced)
+        emit({"source": source, "conv": key, "action": "unplaced", "count": unplaced})
+    return counts
+
+
+def _topic_with(ref):
+    hits = list(db.collection("context_entries")
+                .where(filter=firestore.FieldFilter("refs", "array_contains", str(ref))).limit(1).stream())
+    return hits[0] if hits else None
+
+
+def _legacy_doc(ref):
+    """A Signal message stored on its own, before topics (2026-11-23 to 29): doc id from its timestamp."""
+    return db.collection("context_entries").document(
+        "e" + hashlib.sha1(f"signal:{ref}".encode("utf-8")).hexdigest()[:20])
+
+
+def _rewrite(doc, msgs):
+    if not msgs:
+        doc.reference.delete()
+        return
+    d = doc.to_dict()
+    doc.reference.update(_topic_fields(msgs, d.get("title"), d.get("text")))
+
+
+def remove_message(ref, emit):
+    """The sender deleted a message for everyone, so take it out of its topic (or delete the old entry)."""
+    doc = _topic_with(ref)
+    if doc is not None:
+        _rewrite(doc, [m for m in (doc.to_dict().get("messages") or []) if m.get("ref") != str(ref)])
+        emit({"action": "removed", "topic": doc.id, "ref": str(ref), "why": "sender deleted it"})
+        return True
+    legacy = _legacy_doc(ref)
+    if legacy.get().exists:
+        legacy.delete()
+        emit({"action": "removed", "ref": str(ref), "why": "sender deleted it"})
+        return True
+    return False
+
+
+def edit_message(source, chat, item, emit):
+    """An edit replaces the stored copy. The edited words get the same screen as a new message: if they're
+    sensitive now, the message leaves its topic."""
+    doc = _topic_with(item["ref"])
+    if doc is None:
+        legacy = _legacy_doc(item["ref"])
+        if legacy.get().exists:
+            legacy.delete()  # the old one-message entries can't be re-screened cheaply; drop the stale copy
+            emit({"action": "removed", "ref": str(item["ref"]), "why": "edited before topics existed"})
+        return False
+    v = split_topics(source, chat, None, [item])
+    flagged = (any(t.get("sensitive") is True for t in v.get("topics") or [])
+               or bool(v.get("sensitive_messages")) or _looks_sensitive(_scannable(item)))
+    msgs = doc.to_dict().get("messages") or []
+    if flagged:
+        msgs = [m for m in msgs if m.get("ref") != str(item["ref"])]
+        emit({"action": "removed", "topic": doc.id, "ref": str(item["ref"]), "why": "edit is sensitive"})
+    else:
+        for m in msgs:
+            if m.get("ref") == str(item["ref"]):
+                m.update(text=item["text"][:2000], replyTo=item.get("replyTo"), link=item.get("link"))
+        emit({"action": "edited", "topic": doc.id, "ref": str(item["ref"]), "text": item["text"]})
+    _rewrite(doc, msgs)
+    return True
+
+
+# ---- Signal ----
 
 def _accounts():
     """[(number, uuid)] of the linked account(s), from signal-cli's own account file."""
@@ -179,13 +393,9 @@ def _item(env, dm, names, sent=None):
     if not text or not text.strip():
         return None
     group = dm.get("groupInfo")
-    chat = (group.get("groupName") or "a group chat") if group else None  # None = direct message
     if sent is not None:
-        sender, to = "me", None
-        if not group:
-            to = _who(names, sent.get("destinationUuid"), sent.get("destinationNumber"))
-            if to == "me":
-                chat, to = "Note to Self", None
+        sender = "me"
+        to = None if group else _who(names, sent.get("destinationUuid"), sent.get("destinationNumber"))
     else:
         sender = env.get("sourceName") or _who(names, env.get("sourceUuid"), env.get("sourceNumber"))
         to = None
@@ -197,38 +407,23 @@ def _item(env, dm, names, sent=None):
     pv = (dm.get("previews") or [{}])[0] or {}
     link = ({"url": pv.get("url"), "title": pv.get("title"), "description": pv.get("description")}
             if pv.get("url") else None)
-    return {"source": "signal", "sender": sender, "to": to, "chat": chat, "text": text, "replyTo": reply,
-            "link": link}
+    return {"sender": sender, "to": to, "text": text, "replyTo": reply, "link": link}
 
 
-def _ref(ts):
-    return db.collection("context_entries").document(
-        "e" + hashlib.sha1(f"signal:{ts}".encode("utf-8")).hexdigest()[:20])
+def _conversation(env, dm, sent, item):
+    """(conversation id, chat, partner): the group, Note to Self, or the one person on the other side."""
+    group = dm.get("groupInfo")
+    if group:
+        return f"g:{group.get('groupId')}", group.get("groupName") or "a group chat", None
+    if sent is not None:
+        if item["to"] == "me":
+            return "self", "Note to Self", None
+        return f"u:{sent.get('destinationUuid') or sent.get('destinationNumber')}", None, item["to"]
+    return f"u:{env.get('sourceUuid') or env.get('sourceNumber')}", None, item["sender"]
 
 
-def store(ts, item, verdict):
-    """Write a kept message; delete a stored copy that an edit turned into one we drop."""
-    keep = verdict.get("keep") is True and verdict.get("sensitive") is not True
-    if keep and _looks_sensitive(_scannable(item)):
-        keep = False
-        verdict["backstop"] = True
-    ref = _ref(ts)
-    exists = ref.get().exists
-    if not keep:
-        if exists:
-            ref.delete()
-            return "deleted"
-        return "dropped"
-    fields = {"text": verdict.get("summary") or item["text"], "quote": item["text"], "preview": False,
-              "sender": item["sender"], "to": item["to"], "chat": item["chat"], "replyTo": item["replyTo"],
-              "link": item["link"],
-              "sentAt": datetime.datetime.fromtimestamp(int(ts) / 1000, tz=datetime.timezone.utc)}
-    if exists:
-        ref.update(fields)
-        return "updated"
-    ref.set({**fields, "source": "signal", "sourceRef": str(ts), "createdAt": firestore.SERVER_TIMESTAMP,
-             "usedCantoneseAt": None, "usedMandarinAt": None})
-    return "kept"
+def _emit(payload):
+    print(json.dumps(payload, ensure_ascii=False, default=str))
 
 
 def main():
@@ -240,7 +435,8 @@ def main():
     names = _names(number, accounts)
     out = subprocess.run([SIGNAL_CLI, "-a", number, "-o", "json", "receive"],
                          capture_output=True, text=True, timeout=180).stdout
-    counts = {"kept": 0, "updated": 0, "dropped": 0, "deleted": 0, "failed": 0}
+    counts = {}
+    groups = {}  # conversation id -> {"chat", "partner", "items"}
     for line in out.splitlines():
         try:
             env = json.loads(line).get("envelope", {})
@@ -257,31 +453,34 @@ def main():
             continue
         gone = (dm.get("remoteDelete") or {}).get("timestamp")
         if gone:  # the sender deleted it for everyone, so drop our copy too
-            ref = _ref(gone)
-            if ref.get().exists:
-                ref.delete()
-                counts["deleted"] += 1
-                print(json.dumps({"ref": gone, "action": "deleted", "why": "sender deleted it"}))
+            if remove_message(gone, _emit):
+                counts["removed"] = counts.get("removed", 0) + 1
+            for g in groups.values():
+                g["items"] = [it for it in g["items"] if it["ref"] != str(gone)]
             continue
         item = _item(env, dm, names, sent)
         if not item:
             continue
-        try:
-            verdict = screen(item)
-            action = store(ts, item, verdict)
-            counts[action] += 1
-            if verdict.get("sensitive") is True or verdict.get("backstop"):
-                # Never write a sensitive message to the log, not even inside the model's reason; the kind
-                # (health, money, ...) is enough to check the screen.
-                print(json.dumps({"ref": ts, "action": action, "sensitive": verdict.get("sensitive") is True,
-                                  "kind": str(verdict.get("kind") or "")[:20],
-                                  "backstop": bool(verdict.get("backstop"))}))
+        conv, chat, partner = _conversation(env, dm, sent, item)
+        item.update(ref=str(ts), sentAt=datetime.datetime.fromtimestamp(int(ts) / 1000, tz=UTC))
+        if edit:
+            pending = [it for g in groups.values() for it in g["items"] if it["ref"] == str(ts)]
+            if pending:  # edited before this run stored it
+                pending[0].update(text=item["text"], replyTo=item["replyTo"], link=item["link"])
             else:
-                print(json.dumps({"ref": ts, "item": item, "verdict": verdict, "action": action},
-                                 ensure_ascii=False))
-        except Exception as ex:  # noqa: BLE001 — one bad message must not abort the batch
-            counts["failed"] += 1
-            print(f"signal item {ts} failed: {ex}")
+                try:
+                    edit_message("signal", chat, item, _emit)
+                except Exception as ex:  # noqa: BLE001
+                    print(f"signal edit {ts} failed: {ex}")
+            continue
+        groups.setdefault(conv, {"chat": chat, "partner": partner, "items": []})["items"].append(item)
+    for conv, g in groups.items():
+        try:
+            for k, n in ingest_conversation("signal", conv, g["chat"], g["partner"], g["items"], _emit).items():
+                counts[k] = counts.get(k, 0) + n
+        except Exception as ex:  # noqa: BLE001 — one conversation failing must not stop the others
+            counts["failed"] = counts.get("failed", 0) + len(g["items"])
+            print(f"signal conversation {conv} failed: {ex}")
     print(f"signal ingest: {json.dumps(counts)}")
 
 

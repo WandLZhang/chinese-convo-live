@@ -148,6 +148,63 @@ def quote_block(quote, today, language):
     return "\n".join(lines) + "\n"
 
 
+TOPIC_CHARS = 1800  # the latest messages of a topic that fit in about this many characters reach the model
+
+
+def topic_block(quote, today, language):
+    """A topic: one conversation's messages about one subject, as written, with who said each and when.
+    `quote` = {source, chat (a group's name), partner (the one person in a direct conversation), title, messages:
+    [{sender, to, text, sentDate}]}."""
+    cantonese = language == "cantonese"
+    source = quote.get("source") or "signal"
+    chat, partner, title = quote.get("chat"), quote.get("partner"), (quote.get("title") or "").strip()
+    app_m, app_c = APPS.get(source, (source, source))
+    if source == "messages":
+        app_m, app_c = "短信", "短訊"
+    if cantonese:
+        if source == "email":
+            intro = "最近有幾封電郵來來往往" + (f"，係同{partner}嘅" if partner else "")
+        elif chat:
+            intro = f"最近喺{app_c}嘅「{chat}」入面有段對話"
+        else:
+            intro = f"最近我喺{app_c}同{partner or '一個朋友'}有段對話"
+        lines = [intro + (f"，講緊「{title}」：" if title else "：")]
+    else:
+        if source == "email":
+            intro = "最近有一串邮件往来" + (f"，是和{partner}的" if partner else "")
+        elif chat:
+            intro = f"最近在{app_m}的「{chat}」里有一段对话"
+        else:
+            intro = f"最近我在{app_m}上和{partner or '一个朋友'}有一段对话"
+        lines = [intro + (f"，聊的是「{title}」：" if title else "：")]
+    said, size = [], 0
+    for m in reversed(quote.get("messages") or []):
+        md = _month_day(m.get("sentDate"))
+        when = (f"{md[0]}月{md[1]}號" if cantonese else f"{md[0]}月{md[1]}日") if md else ""
+        who = "我" if m.get("sender") == "me" else (m.get("sender") or ("人哋" if cantonese else "别人"))
+        line = f"{who}" + (f"（{when}）" if when else "") + f"：「{m.get('text', '')}」"
+        if said and size + len(line) > TOPIC_CHARS:
+            break
+        said.append(line)
+        size += len(line)
+    lines += reversed(said)
+    # A group chat full of names made the model cast the learner as one of them (a dinner bet between two
+    # friends came back as the learner's bet), so say plainly which lines are the learner's.
+    lines.append("（淨係標住「我」嗰啲先係我講嘅，其他名都係人哋。）" if cantonese
+                 else "（只有标着「我」的才是我说的，其他名字都是别人。）")
+    if not any(m.get("sender") == "me" for m in quote.get("messages") or []):
+        # The base prompt asks for something to say to the learner, so with no line of theirs the model made one
+        # up for them. Give it the true angle: the learner only saw this.
+        lines.append("（呢段對話我冇出聲，淨係睇到。可以問我點睇，但唔好講到好似係我嘅事。）" if cantonese
+                     else "（这段对话我没说话，只是看到了。可以问我怎么看，但别说成是我的事。）")
+    now = _month_day(today)
+    if now:
+        lines.append(f"（今日係{now[0]}月{now[1]}號）" if cantonese else f"（今天是{now[0]}月{now[1]}日）")
+    if any("@me" in (m.get("text") or "") for m in quote.get("messages") or []):
+        lines.append("（對話入面嘅「@me」即係我）" if cantonese else "（对话里的“@me”指的是我）")
+    return "\n".join(lines) + "\n"
+
+
 def build_prompt(word, alt, language, personal_context, conversation_context, quote=None, today=None):
     """One prompt for every turn: weave the SRS word (or its colloquial alt) into a natural,
     idiomatic sentence that fits the learner's life and the recent exchange. Statement or question
@@ -161,7 +218,11 @@ def build_prompt(word, alt, language, personal_context, conversation_context, qu
         target = alt if alt else word_t
         alt_note = f"（口語，即係書面語「{word_t}」）" if alt else ""
         recent = f"我哋啱啱傾緊：\n{conversation_context}\n" if conversation_context else ""
-        if quote:
+        if quote and quote.get("messages"):
+            facts = topic_block(quote, today, language)
+            tie = ("就算要拗個彎都要扣返呢段對話同啱啱傾嘅嘢（陳述句或問句都得）。"
+                   "對話入面邊個講咗乜要分清楚，唔好將人哋講嘅嘢或者人哋嘅事當咗係我嘅。")
+        elif quote:
             facts = quote_block(quote, today, language)
             tie = "就算要拗個彎都要扣返呢條訊息同啱啱傾嘅嘢（陳述句或問句都得）。" + (
                 "呢條訊息係我自己發嘅。" if mine else
@@ -179,7 +240,11 @@ def build_prompt(word, alt, language, personal_context, conversation_context, qu
     else:
         target = word
         recent = f"我们刚在聊：\n{conversation_context}\n" if conversation_context else ""
-        if quote:
+        if quote and quote.get("messages"):
+            facts = topic_block(quote, today, language)
+            tie = ("就算要绕个弯也要扣上这段对话和刚聊的内容（陈述句或问句都行）。"
+                   "对话里谁说了什么要分清楚，别把别人的话或别人的事安到我头上。")
+        elif quote:
             facts = quote_block(quote, today, language)
             tie = "就算要绕个弯也要扣上这条消息和刚聊的内容（陈述句或问句都行）。" + (
                 "这条消息是我自己发的。" if mine else

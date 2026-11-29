@@ -49,6 +49,10 @@ export interface ContextQuote {
   sentDate: string | null // local calendar date, YYYY-MM-DD
   replyTo: { author: string; text: string } | null // author "me" = the learner
   link: { url: string; title: string | null } | null
+  // A topic (entries since 2026-11-29): one conversation's messages about one subject.
+  partner?: string | null // the one person in a direct conversation
+  title?: string | null
+  messages?: { sender: string; to: string | null; text: string; sentDate: string | null }[] | null
 }
 
 export interface QuestionData {

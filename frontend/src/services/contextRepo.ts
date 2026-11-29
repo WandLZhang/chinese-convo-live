@@ -21,6 +21,15 @@ function usedField(language: Language): 'usedCantoneseAt' | 'usedMandarinAt' {
   return language === 'cantonese' ? 'usedCantoneseAt' : 'usedMandarinAt'
 }
 
+/** One message inside a topic. */
+export interface TopicMessage {
+  sender: string // "me" = the learner
+  to: string | null
+  text: string
+  sentAt?: Date
+  preview?: boolean
+}
+
 export interface ContextEntry {
   id: string
   text: string // one English summary line
@@ -34,6 +43,10 @@ export interface ContextEntry {
   sentAt?: Date
   replyTo?: { author: string; text: string } | null // author "me" = the learner
   link?: { url: string; title?: string | null; description?: string | null } | null
+  // Topics (since 2026-11-29) group one conversation's messages about one subject:
+  title?: string
+  partner?: string | null // the one person in a direct conversation
+  messages?: TopicMessage[]
 }
 
 const WINDOW = 40 // consider the N most recently saved entries of each kind (recency bias)
@@ -46,8 +59,21 @@ function toMillis(v: unknown): number {
   return 0
 }
 
+function asDate(v: unknown): Date | undefined {
+  return v && typeof (v as { toDate?: () => Date }).toDate === 'function' ? (v as { toDate: () => Date }).toDate() : undefined
+}
+
 function toEntry(id: string, data: DocumentData): ContextEntry {
-  const sentAt = data.sentAt && typeof data.sentAt.toDate === 'function' ? data.sentAt.toDate() : undefined
+  const sentAt = asDate(data.sentAt)
+  const messages: TopicMessage[] | undefined = Array.isArray(data.messages)
+    ? data.messages.map((m: DocumentData) => ({
+        sender: String(m.sender ?? ''),
+        to: m.to ?? null,
+        text: String(m.text ?? ''),
+        sentAt: asDate(m.sentAt),
+        preview: m.preview === true,
+      }))
+    : undefined
   return {
     id,
     text: String(data.text ?? ''),
@@ -62,6 +88,7 @@ function toEntry(id: string, data: DocumentData): ContextEntry {
           sentAt,
           replyTo: data.replyTo ?? null,
           link: data.link ?? null,
+          ...(messages ? { messages, title: String(data.title ?? ''), partner: data.partner ?? null } : {}),
         }
       : {}),
   }
@@ -105,6 +132,18 @@ export function quoteFor(entry: ContextEntry): ContextQuote | null {
     sentDate: entry.sentAt ? localDate(entry.sentAt) : null,
     replyTo: entry.replyTo ?? null,
     link: entry.link?.url ? { url: entry.link.url, title: entry.link.title ?? null } : null,
+    ...(entry.messages
+      ? {
+          title: entry.title || null,
+          partner: entry.partner ?? null,
+          messages: entry.messages.map((m) => ({
+            sender: m.sender,
+            to: m.to,
+            text: m.text,
+            sentDate: m.sentAt ? localDate(m.sentAt) : null,
+          })),
+        }
+      : {}),
   }
 }
 

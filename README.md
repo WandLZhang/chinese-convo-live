@@ -133,16 +133,18 @@ PROJECT_ID=your-gcp-project OWNER_EMAIL=you@example.com \
 # re-run the secret-access + scheduler steps of setup_infra.sh now that the secrets/function exist
 ```
 The Signal reader runs on the private VM (`local/signal_vm_startup.sh` installs signal-cli; link a
-device with `local/signal_link.sh`, then `local/signal_ingest.py` runs hourly via cron). Gemini 3.5
-Flash-Lite screens each Signal message first, both the ones people send and the ones the owner sends
-from their phone. It keeps a message only if it has enough content to talk about and holds no
-credentials, codes or account numbers. A kept message is stored as written, with its sender, recipient,
-chat, date, the message it replies to and a shared link's preview, and the generator gets it in that
-form. The Calendar/Gmail/Drive ingest stores only a one-line summary per item, and drops an item
-that holds sensitive data or has nothing to talk about. Entries can also come from WhatsApp, Messenger,
-Messages, Google Chat or email through a feed outside this repo. It imports the same screen from
-`local/signal_ingest.py` and writes the same entry shape, with `source` naming the app and `preview`
-marking a chat-list preview.
+device with `local/signal_link.sh`, then `local/signal_ingest.py` runs hourly via cron). Each run
+groups its messages by conversation, the ones people send and the ones the owner sends from their phone
+alike. Gemini 3.5 Flash-Lite sorts each conversation's new messages into topics. It keeps a topic only
+if, taken as a whole, it has something to talk about. It drops a topic whose subject is sensitive, and a
+single message that holds a credential, a code, an account number or anything personally sensitive. A
+kept topic is one entry: a title, a summary, and its latest 15 messages as written, each with sender,
+time, the message it replies to and a shared link's preview. Messages that continue a topic from the
+last 12 hours join it, and the generator gets the whole exchange. The Calendar/Gmail/Drive ingest
+stores only a one-line summary per item, and drops an item that holds sensitive data or has nothing to
+talk about. Entries can also come from WhatsApp, Messenger, Messages, Google Chat or email through a
+feed outside this repo. It calls the same topic sorter (`ingest_conversation` in
+`local/signal_ingest.py`), with `source` naming the app and `preview` marking a chat-list preview.
 A Firestore TTL policy deletes every `context_entries` doc 30 days after it was saved, and the VM's
 ingest log rotates out after 30 days.
 
