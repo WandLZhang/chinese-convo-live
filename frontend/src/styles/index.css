@@ -395,14 +395,16 @@ body {
   color: var(--accent);
 }
 
-/* Tappable characters in the generated sentence (dictionary lookup on tap) */
+/* Tappable characters in the generated sentence (dictionary lookup on tap). No :active style: Chrome treats any
+   element with one as a tap-adjustment target, which can move a tap onto the next character. The highlight goes
+   on the characters the pop-out is showing instead. */
 .tap-char {
   cursor: pointer;
   border-radius: 3px;
   transition: background 0.1s;
 }
-.tap-char:active {
-  background: color-mix(in srgb, var(--accent) 30%, transparent);
+.tap-char.picked {
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
 }
 
 /* Translation / source-context revealed under a divider inside the bubble */
@@ -494,6 +496,20 @@ body {
   border-radius: 12px;
   padding: 8px 12px;
   box-shadow: var(--md-sys-elevation-2);
+  cursor: pointer;
+}
+/* ‹ › in the pop-out's corner: step to the neighboring character. */
+.dict-steps {
+  float: right;
+  margin: -4px -6px 0 8px;
+}
+.dict-step {
+  border: 0;
+  background: none;
+  color: var(--text-secondary);
+  font-size: 20px;
+  line-height: 1;
+  padding: 2px 7px;
   cursor: pointer;
 }
 .dict-word {
