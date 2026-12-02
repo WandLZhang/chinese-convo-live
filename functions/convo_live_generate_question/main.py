@@ -24,7 +24,8 @@ import traceback
 import functions_framework
 import google.auth
 import opencc
-from anthropic import AnthropicVertex
+from google import genai
+from google.genai.types import Content, GenerateContentConfig, Part
 from flask import Response, jsonify, stream_with_context
 
 # Force our own INFO handler: importing the anthropic SDK configures root logging, which makes a
@@ -42,8 +43,8 @@ logger.propagate = False
 # hardcoded. This is where Claude (Vertex) is billed and served.
 _, _adc_project = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
 LLM_PROJECT = os.getenv("PROJECT_ID") or _adc_project
-GEN_MODEL = "claude-sonnet-5"  # benchmark-selected: most authentic colloquial Cantonese/Mandarin
-_client = AnthropicVertex(region="global", project_id=LLM_PROJECT)
+GEN_MODEL = "gemini-4-neon"
+_client = genai.Client(vertexai=True, project=LLM_PROJECT, location="global")
 
 # Sonnet 5 emits a thinking block on EVERY call (~120-190 tokens) before the sentence, so a tight
 # budget truncates mid-sentence — worst on awkward-to-place words (查获 thought ~185 tokens and got
@@ -262,31 +263,42 @@ def build_prompt(word, alt, language, personal_context, conversation_context, qu
     return prompt, target
 
 
-def _claude_full(system, nudge, max_tokens):
+def _gen_full(system, nudge, max_tokens):
     """Whole (non-streamed) generation — used by the alt path so the output can be validated."""
-    msg = _client.messages.create(model=GEN_MODEL, max_tokens=max_tokens, system=system,
-                                  messages=[{"role": "user", "content": nudge}])
-    return "".join(b.text for b in msg.content if getattr(b, "type", None) == "text").strip()
+    resp = _client.models.generate_content(
+        model=GEN_MODEL,
+        contents=nudge,
+        config=GenerateContentConfig(system_instruction=system, max_output_tokens=max_tokens),
+    )
+    return (resp.text or "").strip()
 
 
-def _claude_rewrite(system, nudge, first, target, language, max_tokens):
+def _gen_rewrite(system, nudge, first, target, language, max_tokens):
     """One more try when a sentence left out the target word: show the model its sentence, name the word."""
     ask = (f"頭先嗰句冇用到「{target}」。重新寫過一句，句入面一定要原樣出現「{target}」，其他要求照舊。淨係輸出嗰句。"
            if language == "cantonese" else
            f"刚才那句没有用到「{target}」。重新写一句，句子里一定要原样出现「{target}」，其他要求不变。只输出那一句。")
-    msg = _client.messages.create(model=GEN_MODEL, max_tokens=max_tokens, system=system,
-                                  messages=[{"role": "user", "content": nudge},
-                                            {"role": "assistant", "content": first},
-                                            {"role": "user", "content": ask}])
-    return "".join(b.text for b in msg.content if getattr(b, "type", None) == "text").strip()
+    resp = _client.models.generate_content(
+        model=GEN_MODEL,
+        contents=[
+            Content(role="user", parts=[Part.from_text(text=nudge)]),
+            Content(role="model", parts=[Part.from_text(text=first)]),
+            Content(role="user", parts=[Part.from_text(text=ask)]),
+        ],
+        config=GenerateContentConfig(system_instruction=system, max_output_tokens=max_tokens),
+    )
+    return (resp.text or "").strip()
 
 
-def _claude_stream(system, nudge, max_tokens):
+def _gen_stream(system, nudge, max_tokens):
     """Token stream for the direct path (natural typewriter UX)."""
-    with _client.messages.stream(model=GEN_MODEL, max_tokens=max_tokens, system=system,
-                                 messages=[{"role": "user", "content": nudge}]) as stream:
-        for text in stream.text_stream:
-            yield text
+    for chunk in _client.models.generate_content_stream(
+        model=GEN_MODEL,
+        contents=nudge,
+        config=GenerateContentConfig(system_instruction=system, max_output_tokens=max_tokens),
+    ):
+        if chunk.text:
+            yield chunk.text
 
 
 @functions_framework.http
@@ -320,7 +332,7 @@ def convo_live_generate_question(request):
         if alt and language == "cantonese":
             text = ""
             for attempt in range(2):  # 1 retry max — a word the model won't produce won't appear on retry either
-                text = _claude_full(system, nudge, max_tokens)
+                text = _gen_full(system, nudge, max_tokens)
                 logger.info(f"alt-gen attempt {attempt}: {text}")
                 if alt in text:
                     break
@@ -339,13 +351,13 @@ def convo_live_generate_question(request):
         def gen_stream():
             collected = []
             try:
-                for delta in _claude_stream(system, nudge, max_tokens):
+                for delta in _gen_stream(system, nudge, max_tokens):
                     collected.append(delta)
                     yield delta
                 first = "".join(collected)
                 if not has_target(first, target):
                     logger.warning(f"target '{target}' missing from the streamed sentence, rewriting: {first}")
-                    fixed = _claude_rewrite(system, nudge, first, target, language, max_tokens)
+                    fixed = _gen_rewrite(system, nudge, first, target, language, max_tokens)
                     logger.info(f"REWRITE ({'has' if has_target(fixed, target) else 'STILL MISSING'} '{target}'): {fixed}")
                     collected = [fixed]
                     yield RETRY_MARK + fixed
