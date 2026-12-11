@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { hitsWord, type RawEntry } from './dict'
 
-// Entries copied verbatim from the live blob (storage.googleapis.com/wz-convo-live-canto-dict/canto-dict.min.json).
+// Entries copied verbatim from the live blob (wandlzhang.github.io/subtitle-everything/canto-dict.min.json).
 // The blob keys each word under both scripts with identical entries; 发 holds both 發 and 髮.
 const SEND = {
   d: ['to send out', "to show (one's feeling)", 'to issue', 'to develop', 'to make a bundle of money',
