@@ -1,8 +1,7 @@
 import { appConfig } from './firebase.config'
 import type { Language } from '../types'
 
-// Cloud Run service, not a Cloud Function: SenseVoice needs the ffmpeg binary and a 237MB model baked
-// into a container image, so it has its own *.run.app URL rather than the cloudfunctions.net base.
+// Cloud Run service calling Vertex AI `gemini-transcribe-1` (scales to zero when idle).
 const TRANSCRIBE_URL = appConfig.transcribeUrl
 
 function blobToBase64(blob: Blob): Promise<string> {

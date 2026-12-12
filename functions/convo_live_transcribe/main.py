@@ -1,28 +1,25 @@
 """
 convo_live_transcribe — transcribe a recorded spoken reply into Chinese text.
 
-Powers the mic button. Model: SenseVoice (sherpa-onnx), self-hosted on Cloud Run. Benchmark-selected in
-language-benchmarks/tasks/speech-to-text: on REAL Cantonese speech it scored best on meaning (4.00/5 vs
-gemini-3.5-flash 3.67, chirp_3 3.75) at RTF 0.083 — roughly 0.4 s for a 5 s utterance, ~8x faster than
-the Gemini audio path it replaces.
+Powers the in-app mic button in ChatInput. Model: Gemini Transcribe 1 (`gemini-transcribe-1`, GA)
+on Vertex AI (`us` multi-region). Benchmark-selected in language-benchmarks/tasks/speech-to-text
+on 59 real HK Cantonese podcast clips (怪獸冰室): 4.441/5 meaning vs 4.119 for SenseVoice
+(+0.322, 20W-8L, t=+2.34), native HK Traditional characters (no OpenCC `系` bug), clean English
+proper-noun code-switching, and direct browser `audio/webm` input (no ffmpeg or warm 2 GiB model
+container needed).
 
-Known and accepted limitation: SenseVoice garbles English/proper nouns ("Crunchyroll" -> "CRUNCHY ROALD").
-The UI drops the transcript into the input for review, so names get fixed by hand before grading. The
-upside of a context-free recogniser: it cannot hallucinate the vocabulary word you were supposed to use,
-so a transcript can never wrongly satisfy `meaningful_usage` downstream.
-
-Browsers send whatever MediaRecorder produced (usually audio/webm;codecs=opus), so ffmpeg normalises to
-16 kHz mono PCM before decoding.
+Intentionally does NOT pass `targetWord` into `customVocabulary`: biasing on the graded target
+word risks false inserts that could wrongly satisfy `meaningful_usage` downstream.
 """
 import base64
 import logging
 import os
-import subprocess
 import time
 import traceback
 
-import numpy as np
-import sherpa_onnx
+import google.auth
+import google.auth.transport.requests
+import requests
 from flask import Flask, jsonify, request
 
 # Explicit INFO handler: a bare logging.basicConfig can be silently disabled by an earlier library
@@ -35,48 +32,86 @@ if not logger.handlers:
     logger.addHandler(_h)
 logger.propagate = False
 
-MODEL_DIR = os.getenv("MODEL_DIR", "/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09")
-SAMPLE_RATE = 16000
-MAX_AUDIO_BYTES = 10 * 1024 * 1024   # a spoken reply is a few seconds; this is a generous ceiling
-MAX_SECONDS = 120                    # ffmpeg guard against a pathological upload
+MODEL = os.getenv("TRANSCRIBE_MODEL", "gemini-transcribe-1")
+LOCATION = os.getenv("TRANSCRIBE_LOCATION", "us")  # Supported multi-regions: "us" or "eu"
+MAX_AUDIO_BYTES = 10 * 1024 * 1024  # a spoken reply is a few seconds; generous ceiling
+
+LANG_CODES = {
+    "cantonese": ["yue-Hant-HK", "en-US"],
+    "mandarin": ["cmn-Hans-CN", "en-US"],
+}
+
+_creds, _default_project = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+PROJECT_ID = os.getenv("PROJECT_ID") or _default_project
 
 app = Flask(__name__)
 CORS = {"Access-Control-Allow-Origin": "*"}
 
 
-def _load():
-    """Load once at import (~1.6 s) and reuse; min-instances=1 keeps it warm."""
+def _access_token() -> str:
+    if not _creds.valid or not _creds.token:
+        _creds.refresh(google.auth.transport.requests.Request())
+    return _creds.token
+
+
+def _normalize_mime(raw_mime: str) -> str:
+    """Strip codec parameters (e.g. 'audio/webm;codecs=opus' -> 'audio/webm')."""
+    base = (raw_mime or "audio/webm").split(";")[0].strip().lower()
+    return base or "audio/webm"
+
+
+def _call_transcribe(audio_b64: str, mime: str, language: str) -> tuple[str, float, dict]:
+    lcodes = LANG_CODES.get(language, LANG_CODES["cantonese"])
+    url = (
+        f"https://aiplatform.{LOCATION}.rep.googleapis.com/v1/projects/{PROJECT_ID}"
+        f"/locations/{LOCATION}/publishers/google/models/{MODEL}:generateContent"
+    )
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"inlineData": {"mimeType": mime, "data": audio_b64}}],
+            }
+        ],
+        "generationConfig": {
+            "audioTranscriptionConfig": {
+                "languageCodes": lcodes,
+            }
+        },
+    }
+    headers = {
+        "Authorization": f"Bearer {_access_token()}",
+        "Content-Type": "application/json",
+    }
     t0 = time.monotonic()
-    model = os.path.join(MODEL_DIR, "model.int8.onnx")
-    rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-        model=model, tokens=os.path.join(MODEL_DIR, "tokens.txt"), use_itn=True)
-    logger.info(f"SenseVoice loaded from {MODEL_DIR} in {time.monotonic() - t0:.2f}s")
-    return rec
-
-
-_recognizer = _load()
-
-
-def to_pcm(audio: bytes) -> np.ndarray:
-    """Any container/codec -> float32 mono 16 kHz, via ffmpeg on stdin/stdout."""
-    proc = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-t", str(MAX_SECONDS),
-         "-i", "pipe:0", "-ar", str(SAMPLE_RATE), "-ac", "1", "-f", "s16le", "pipe:1"],
-        input=audio, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed: {proc.stderr.decode('utf-8', 'ignore')[:200]}")
-    return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+    resp = requests.post(url, headers=headers, json=payload, timeout=90)
+    elapsed = time.monotonic() - t0
+    if resp.status_code != 200:
+        raise RuntimeError(f"{MODEL} upstream {resp.status_code}: {resp.text[:500]}")
+    body = resp.json()
+    parts = (body.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
+    text = "".join(p.get("text", "") for p in parts).strip()
+    return text, elapsed, body.get("usageMetadata") or {}
 
 
 @app.route("/", methods=["POST", "OPTIONS"])
 def transcribe():
     if request.method == "OPTIONS":
-        return ("", 204, {**CORS, "Access-Control-Allow-Methods": "POST",
-                          "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "3600"})
+        return (
+            "",
+            204,
+            {
+                **CORS,
+                "Access-Control-Allow-Methods": "POST",
+                "Access-Control-Allow-Headers": "Content-Type",
+                "Access-Control-Max-Age": "3600",
+            },
+        )
     try:
         req = request.get_json(silent=True) or {}
         audio_b64 = req.get("audio") or ""
-        mime = req.get("mimeType", "audio/webm")
+        raw_mime = req.get("mimeType", "audio/webm")
+        language = (req.get("language") or "cantonese").lower()
         if not audio_b64:
             return (jsonify({"error": "audio required"}), 400, CORS)
         try:
@@ -85,28 +120,27 @@ def transcribe():
             return (jsonify({"error": "audio must be base64"}), 400, CORS)
         if len(audio) > MAX_AUDIO_BYTES:
             return (jsonify({"error": "audio too large"}), 413, CORS)
-
-        t0 = time.monotonic()
-        pcm = to_pcm(audio)
-        t_decode = time.monotonic() - t0
-        if pcm.size == 0:
-            logger.info(f"no audio decoded (mime={mime}, {len(audio)}B)")
+        if not audio:
+            logger.info(f"empty audio payload (language={language}, mime={raw_mime})")
             return (jsonify({"text": ""}), 200, CORS)
 
-        t1 = time.monotonic()
-        stream = _recognizer.create_stream()
-        stream.accept_waveform(SAMPLE_RATE, pcm)
-        _recognizer.decode_stream(stream)
-        text = stream.result.text.strip()
-        t_asr = time.monotonic() - t1
+        mime = _normalize_mime(raw_mime)
+        logger.info(
+            f"request payload: model={MODEL} location={LOCATION} project={PROJECT_ID} "
+            f"language={language} mime={mime} raw_mime={raw_mime} bytes={len(audio)}"
+        )
 
-        logger.info(f"mime={mime} bytes={len(audio)} audio={pcm.size / SAMPLE_RATE:.1f}s "
-                    f"ffmpeg={t_decode:.2f}s asr={t_asr:.2f}s")
-        logger.info(f"TRANSCRIPT: {text!r}")
+        text, elapsed, usage = _call_transcribe(audio_b64, mime, language)
+        logger.info(
+            f"response: model={MODEL} elapsed={elapsed:.2f}s usage={usage} TRANSCRIPT={text!r}"
+        )
         return (jsonify({"text": text}), 200, CORS)
+    except RuntimeError as e:
+        logger.error(f"upstream error: {e}")
+        return (jsonify({"error": str(e)}), 502, CORS)
     except Exception as e:  # noqa: BLE001
-        logger.error(f"error: {e}\n{traceback.format_exc()}")
-        return (jsonify({"error": str(e)}), 500, CORS)
+        logger.error(f"error ({MODEL}): {e}\n{traceback.format_exc()}")
+        return (jsonify({"error": f"{MODEL}: {e}"}), 500, CORS)
 
 
 @app.route("/health", methods=["GET"])

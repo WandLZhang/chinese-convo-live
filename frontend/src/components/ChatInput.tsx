@@ -53,7 +53,7 @@ export default function ChatInput({
     }
   }
 
-  // ⏹ stop -> transcript lands in the field so names (which SenseVoice garbles) can be fixed first.
+  // ⏹ stop -> transcript lands in the field for review before sending.
   const stopAndFill = async () => {
     const blob = await rec.stop()
     if (blob) void runTranscription(blob, false)
