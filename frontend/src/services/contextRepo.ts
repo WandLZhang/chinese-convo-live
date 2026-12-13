@@ -100,16 +100,33 @@ function toEntry(id: string, data: DocumentData): ContextEntry {
  * summary-only entries fill in meanwhile (see chooseEntries). A Firestore TTL policy deletes every entry 30 days
  * after it was saved. Empty array only if the collection is empty.
  */
-export async function pickContext(language: Language, n = 1): Promise<ContextEntry[]> {
+export async function pickContext(
+  language: Language,
+  n = 1,
+  excludeIds?: Set<string>,
+): Promise<ContextEntry[]> {
   const col = collection(db, COLLECTION)
   const field = usedField(language)
   // orderBy('sentAt') returns only the docs that have the field, which is the quoted ones.
-  const quoted = (await getDocs(query(col, orderBy('sentAt', 'desc'), limit(WINDOW)))).docs
+  const allQuoted = (await getDocs(query(col, orderBy('sentAt', 'desc'), limit(WINDOW)))).docs
   const recent = (await getDocs(query(col, orderBy('createdAt', 'desc'), limit(WINDOW)))).docs
-  const summaries = recent.filter((d) => !(typeof d.data().quote === 'string' && d.data().quote))
-  const chosen = chooseEntries(quoted, summaries, (d) => toMillis(d.data()[field]), Date.now(), n)
-  console.log('[pickContext]', language, { quoted: quoted.length, summaries: summaries.length,
-    chosen: chosen.map((d) => d.id) })
+  const allSummaries = recent.filter((d) => !(typeof d.data().quote === 'string' && d.data().quote))
+  const keep = <T extends { id: string }>(arr: T[]) =>
+    excludeIds?.size ? arr.filter((d) => !excludeIds.has(d.id)) : arr
+  const quoted = keep(allQuoted)
+  const summaries = keep(allSummaries)
+  const chosen = chooseEntries(
+    quoted.length || summaries.length ? quoted : allQuoted,
+    quoted.length || summaries.length ? summaries : allSummaries,
+    (d) => toMillis(d.data()[field]),
+    Date.now(),
+    n,
+  )
+  console.log('[pickContext]', language, {
+    quoted: quoted.length,
+    summaries: summaries.length,
+    chosen: chosen.map((d) => d.id),
+  })
   return chosen.map((d) => toEntry(d.id, d.data()))
 }
 

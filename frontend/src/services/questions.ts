@@ -73,7 +73,7 @@ export async function generateQuestion(
     )
   }
 
-  // The function streams plain question text — real Gemini 3.8 Flash tokens for the direct case, or the
+  // The function streams plain question text — real Gemini 4 Carbon tokens for the direct case, or the
   // whole validated sentence for the alt case. Assemble it, surfacing chunks for a typewriter.
   const reader = response.body.getReader()
   const decoder = new TextDecoder()

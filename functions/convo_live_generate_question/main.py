@@ -10,10 +10,11 @@ Output is the raw question text, streamed for the direct case; the alt case is
 generated whole (so it can be validated) then emitted. The client already knows word/alt from
 the Firestore doc, so no JSON metadata is returned — just the text.
 
-Model: Gemini 3.8 Flash on Vertex AI (`google-genai`, global endpoint) with `ThinkingLevel.LOW`
+Model: Gemini 4 Carbon on Vertex AI (`google-genai`, global endpoint) with `ThinkingLevel.LOW`
 and a generous output token ceiling so internal thinking tokens never starve the visible
 sentence. Benchmark-selected (2026-12-13, n=16 real Firestore cards, dual judge panel) as the
-best Gemini speed-and-authenticity balance (3.88/5, 16/16 hit, 5.79s p50 / 7.89s p95 TTFT).
+top Gemini model on both Chinese authenticity and speed (4.16/5, 4.25 Cantonese, 16/16 hit,
+3.68-4.36s p50 TTFT); paired with frontend next-card prefetching for instant transitions.
 """
 import datetime
 import json
@@ -43,11 +44,11 @@ logger.propagate = False
 # hardcoded. This is where Vertex AI is billed and served.
 _, _adc_project = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
 LLM_PROJECT = os.getenv("PROJECT_ID") or _adc_project
-GEN_MODEL = "gemini-3.8-flash"
+GEN_MODEL = "gemini-4-carbon"
 THINKING_LEVEL = ThinkingLevel.LOW
 _client = genai.Client(vertexai=True, project=LLM_PROJECT, location="global")
 
-# Vertex AI counts thinking tokens against max_output_tokens. Gemini 3.8 Flash uses ~500-900
+# Vertex AI counts thinking tokens against max_output_tokens. Gemini 4 Carbon uses ~0-500
 # thinking tokens at ThinkingLevel.LOW, so the old Sonnet 5 cap of 1200 risked starving visible
 # output to "" (finish_reason=MAX_TOKENS). Unused max_output_tokens costs nothing.
 # Exported so bench/ imports the SAME value as production.

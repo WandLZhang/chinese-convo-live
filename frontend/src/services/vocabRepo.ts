@@ -50,7 +50,11 @@ function toEntry(id: string, data: DocumentData): VocabEntry {
  * for a missing field, so this pages through the collection by `timestamp` and filters here
  * (fixes the old single 50-doc window, which ran dry once its 50 oldest words were reviewed).
  */
-async function findNewVocab(language: Language, max: number): Promise<VocabEntry[]> {
+async function findNewVocab(
+  language: Language,
+  max: number,
+  excludeIds?: Set<string>,
+): Promise<VocabEntry[]> {
   const vocabRef = collection(db, COLLECTION)
   const found: VocabEntry[] = []
   let cursor: QueryDocumentSnapshot | null = null
@@ -61,6 +65,7 @@ async function findNewVocab(language: Language, max: number): Promise<VocabEntry
         : query(vocabRef, orderBy('timestamp'), limit(NEW_SCAN_PAGE)),
     )
     for (const d of page.docs) {
+      if (excludeIds?.has(d.id)) continue
       if (!isNew(d.data(), language)) continue
       found.push(toEntry(d.id, d.data()))
       if (found.length >= max) return found
@@ -85,15 +90,20 @@ export interface NextVocabResult {
  * Before this, every due word was served most recently due first, so each word passed 3 days
  * earlier jumped ahead of words that had waited months.
  */
-export async function selectNextVocab(language: Language): Promise<NextVocabResult> {
+export async function selectNextVocab(
+  language: Language,
+  excludeIds?: Set<string>,
+): Promise<NextVocabResult> {
   const vocabRef = collection(db, COLLECTION)
   const now = Timestamp.now()
   const rf = reviewField(language)
   const dataOf = (d: QueryDocumentSnapshot) => d.data()
+  const keep = (docs: QueryDocumentSnapshot[]) =>
+    excludeIds?.size ? docs.filter((d) => !excludeIds.has(d.id)) : docs
 
   // 1-2) Everything due. No cap: the due set is small, and a cap could hide the oldest words.
   const dueSnap = await getDocs(query(vocabRef, where(rf, '<=', now), orderBy(rf)))
-  const due = pickNext(dueSnap.docs, dataOf, language, now.toDate())
+  const due = pickNext(keep(dueSnap.docs), dataOf, language, now.toDate())
   if (due) {
     const vocab = toEntry(due.id, due.data())
     console.log('[selectNextVocab] due:', vocab)
@@ -101,7 +111,7 @@ export async function selectNextVocab(language: Language): Promise<NextVocabResu
   }
 
   // 3) Oldest never-reviewed (in this language) word.
-  const [fresh] = await findNewVocab(language, 1)
+  const [fresh] = await findNewVocab(language, 1, excludeIds)
   if (fresh) {
     console.log('[selectNextVocab] new:', fresh)
     return { vocab: fresh }
@@ -116,7 +126,7 @@ export async function selectNextVocab(language: Language): Promise<NextVocabResu
       orderBy(rf),
     ),
   )
-  const ahead = pickLearnAhead(soonSnap.docs, dataOf, language, now.toDate())
+  const ahead = pickLearnAhead(keep(soonSnap.docs), dataOf, language, now.toDate())
   if (ahead) {
     const vocab = toEntry(ahead.id, ahead.data())
     console.log('[selectNextVocab] learn ahead:', vocab)

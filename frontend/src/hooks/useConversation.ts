@@ -1,8 +1,9 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Timestamp } from 'firebase/firestore'
 import type { ContextQuote, Language, QuestionData, VocabEntry } from '../types'
 import { selectNextVocab, selectRandomVocab } from '../services/vocabRepo'
 import { generateQuestion, generateAudio } from '../services/questions'
+import { createCardPrefetcher } from '../services/prefetch'
 import {
   pickContext,
   markContextUsed,
@@ -64,6 +65,19 @@ export function useConversation({ language }: UseConversationArgs) {
   const currentVocabRef = useRef<VocabEntry | null>(null)
   const currentQuestionRef = useRef<QuestionData | null>(null)
   const lastExchangeRef = useRef<{ question: string; answer: string } | null>(null)
+  const prefetcherRef = useRef(
+    createCardPrefetcher({
+      selectNextVocab,
+      pickContext,
+      generateQuestion,
+      generateAudio,
+      previewGrades,
+    }),
+  )
+
+  useEffect(() => {
+    prefetcherRef.current.clear()
+  }, [language])
 
   const patchTurn = useCallback((id: string, patch: Partial<Turn>) => {
     setTurns((prev) => prev.map((t) => (t.id === id ? ({ ...t, ...patch } as Turn) : t)))
@@ -132,6 +146,9 @@ export function useConversation({ language }: UseConversationArgs) {
           )
         }
 
+        // Prefetch the next due card while the user reads/answers this one (0s wait on Next/Grade).
+        prefetcherRef.current.start(language, vocab.id, contextEntryIds[0])
+
         // Pre-generate audio in the background (old app's pattern).
         generateAudio(resp.question, language)
           .then((a) => {
@@ -167,10 +184,76 @@ export function useConversation({ language }: UseConversationArgs) {
       currentQuestionRef.current = null
       currentVocabRef.current = vocab
       const turnId = uid()
+
+      const applyPrefetched = (prefetched: Awaited<ReturnType<typeof prefetcherRef.current.take>>, alreadyInTurns: boolean) => {
+        if (!prefetched) return
+        const question: QuestionData = { ...prefetched.question, audioLoading: true }
+        currentQuestionRef.current = question
+        if (alreadyInTurns) {
+          patchTurn(turnId, { question, sourceContext: prefetched.sourceContext } as Partial<AssistantTurn>)
+        } else {
+          setTurns((prev) => [
+            ...prev,
+            {
+              id: turnId,
+              role: 'assistant',
+              vocab,
+              question,
+              isOpener,
+              sourceContext: prefetched.sourceContext,
+            },
+          ])
+        }
+        for (const id of prefetched.contextEntryIds) {
+          markContextUsed(id, language).catch((err) =>
+            console.warn('[conversation] mark context used failed:', err),
+          )
+        }
+        prefetched.gradesPromise
+          .then((grades) => {
+            if (grades) patchTurn(turnId, { grades } as Partial<AssistantTurn>)
+          })
+          .catch((err) => console.warn('[conversation] grade preview failed:', err))
+        prefetched.audioPromise
+          .then((audio) => {
+            const settled = audio
+              ? { ...question, audio, audioLoading: false }
+              : { ...question, audioLoading: false }
+            if (currentQuestionRef.current?.word === question.word) {
+              currentQuestionRef.current = settled
+            }
+            patchTurn(turnId, { question: settled } as Partial<AssistantTurn>)
+          })
+          .catch((err) => {
+            console.error('[conversation] audio pre-generation failed:', err)
+            const noAudio = { ...question, audioLoading: false }
+            patchTurn(turnId, { question: noAudio } as Partial<AssistantTurn>)
+          })
+        prefetcherRef.current.start(language, vocab.id, prefetched.contextEntryIds[0])
+      }
+
+      // Fast path: already finished in background — render immediately with zero shimmer flash.
+      const ready = isOpener ? null : prefetcherRef.current.takeReady(language, vocab.id)
+      if (ready) {
+        applyPrefetched(ready, false)
+        setBusy(false)
+        return
+      }
+
+      // Otherwise show shimmer immediately while either awaiting an in-flight prefetch or streaming live.
       setTurns((prev) => [
         ...prev,
         { id: turnId, role: 'assistant', vocab, question: null, isOpener },
       ])
+      if (!isOpener) {
+        const inFlight = await prefetcherRef.current.take(language, vocab.id)
+        if (inFlight) {
+          applyPrefetched(inFlight, true)
+          setBusy(false)
+          return
+        }
+      }
+
       // The Anki buttons' interval labels load while the sentence streams.
       previewGrades(vocab.id, language)
         .then((options) => {
@@ -218,6 +301,7 @@ export function useConversation({ language }: UseConversationArgs) {
 
   /** Begin a fresh conversation (used on load and on language change). */
   const start = useCallback(async () => {
+    prefetcherRef.current.clear()
     setTurns([])
     currentVocabRef.current = null
     currentQuestionRef.current = null
