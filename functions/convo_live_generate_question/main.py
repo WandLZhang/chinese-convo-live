@@ -6,14 +6,14 @@ Design (locked): the colloquial-alternative decision is PRE-COMPUTED into Firest
   - alt present  -> write a natural question using the colloquial word `alt` (meaning anchored
                    by the formal `word`), validated + retried so `alt` actually appears.
   - alt absent   -> write a natural question using `word` directly.
-Output is the raw question text, streamed (Claude tokens) for the direct case; the alt case is
+Output is the raw question text, streamed for the direct case; the alt case is
 generated whole (so it can be validated) then emitted. The client already knows word/alt from
 the Firestore doc, so no JSON metadata is returned — just the text.
 
-Model: Claude Sonnet 5 on Vertex (AnthropicVertex SDK) — benchmark-selected for the most authentic
-colloquial Cantonese/Mandarin (natural word usage + register; e.g. 雪糕 not 冰淇淋, 擔保 in its real
-vouch sense); TTFT ~0.6s streamed. Swap GEN_MODEL to change (a Grok/MaaS model would instead need
-the OpenAI-compatible endpoint path).
+Model: Gemini 3.8 Flash on Vertex AI (`google-genai`, global endpoint) with `ThinkingLevel.LOW`
+and a generous output token ceiling so internal thinking tokens never starve the visible
+sentence. Benchmark-selected (2026-12-13, n=16 real Firestore cards, dual judge panel) as the
+best Gemini speed-and-authenticity balance (3.88/5, 16/16 hit, 5.79s p50 / 7.89s p95 TTFT).
 """
 import datetime
 import json
@@ -25,7 +25,7 @@ import functions_framework
 import google.auth
 import opencc
 from google import genai
-from google.genai.types import Content, GenerateContentConfig, Part
+from google.genai.types import Content, GenerateContentConfig, Part, ThinkingConfig, ThinkingLevel
 from flask import Response, jsonify, stream_with_context
 
 # Force our own INFO handler: importing the anthropic SDK configures root logging, which makes a
@@ -40,17 +40,18 @@ if not logger.handlers:
 logger.propagate = False
 
 # Project = the deploy project (from ADC), overridable via PROJECT_ID — no project id is
-# hardcoded. This is where Claude (Vertex) is billed and served.
+# hardcoded. This is where Vertex AI is billed and served.
 _, _adc_project = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
 LLM_PROJECT = os.getenv("PROJECT_ID") or _adc_project
-GEN_MODEL = "gemini-4-neon"
+GEN_MODEL = "gemini-3.8-flash"
+THINKING_LEVEL = ThinkingLevel.LOW
 _client = genai.Client(vertexai=True, project=LLM_PROJECT, location="global")
 
-# Sonnet 5 emits a thinking block on EVERY call (~120-190 tokens) before the sentence, so a tight
-# budget truncates mid-sentence — worst on awkward-to-place words (查获 thought ~185 tokens and got
-# cut at the old value of 200). Streaming means unused budget costs nothing. Exported so the
-# benchmark imports the SAME value as production (bench/prod drift is what hid the truncation bug).
-MAX_TOKENS = 1200
+# Vertex AI counts thinking tokens against max_output_tokens. Gemini 3.8 Flash uses ~500-900
+# thinking tokens at ThinkingLevel.LOW, so the old Sonnet 5 cap of 1200 risked starving visible
+# output to "" (finish_reason=MAX_TOKENS). Unused max_output_tokens costs nothing.
+# Exported so bench/ imports the SAME value as production.
+MAX_TOKENS = 8192
 
 CORS = {"Access-Control-Allow-Origin": "*"}
 STREAM_HEADERS = {**CORS, "X-Accel-Buffering": "no", "Cache-Control": "no-cache"}
@@ -263,18 +264,39 @@ def build_prompt(word, alt, language, personal_context, conversation_context, qu
     return prompt, target
 
 
+def _gen_config(system, max_tokens):
+    return GenerateContentConfig(
+        system_instruction=system,
+        max_output_tokens=max_tokens,
+        thinking_config=ThinkingConfig(thinking_level=THINKING_LEVEL),
+    )
+
+
+def _log_usage(tag, resp):
+    cand = (resp.candidates or [None])[0]
+    finish = getattr(cand, "finish_reason", None)
+    um = getattr(resp, "usage_metadata", None)
+    thoughts = getattr(um, "thoughts_token_count", None)
+    out = getattr(um, "candidates_token_count", None)
+    total = getattr(um, "total_token_count", None)
+    logger.info(f"{tag}: model={GEN_MODEL} finish={finish} thoughts={thoughts} out={out} total={total}")
+
+
 def _gen_full(system, nudge, max_tokens):
     """Whole (non-streamed) generation — used by the alt path so the output can be validated."""
     resp = _client.models.generate_content(
         model=GEN_MODEL,
         contents=nudge,
-        config=GenerateContentConfig(system_instruction=system, max_output_tokens=max_tokens),
+        config=_gen_config(system, max_tokens),
     )
+    _log_usage("gen_full", resp)
     return (resp.text or "").strip()
 
 
 def _gen_rewrite(system, nudge, first, target, language, max_tokens):
     """One more try when a sentence left out the target word: show the model its sentence, name the word."""
+    if not first.strip():
+        return _gen_full(system, nudge, max_tokens)
     ask = (f"頭先嗰句冇用到「{target}」。重新寫過一句，句入面一定要原樣出現「{target}」，其他要求照舊。淨係輸出嗰句。"
            if language == "cantonese" else
            f"刚才那句没有用到「{target}」。重新写一句，句子里一定要原样出现「{target}」，其他要求不变。只输出那一句。")
@@ -285,20 +307,25 @@ def _gen_rewrite(system, nudge, first, target, language, max_tokens):
             Content(role="model", parts=[Part.from_text(text=first)]),
             Content(role="user", parts=[Part.from_text(text=ask)]),
         ],
-        config=GenerateContentConfig(system_instruction=system, max_output_tokens=max_tokens),
+        config=_gen_config(system, max_tokens),
     )
+    _log_usage("gen_rewrite", resp)
     return (resp.text or "").strip()
 
 
 def _gen_stream(system, nudge, max_tokens):
     """Token stream for the direct path (natural typewriter UX)."""
+    last_chunk = None
     for chunk in _client.models.generate_content_stream(
         model=GEN_MODEL,
         contents=nudge,
-        config=GenerateContentConfig(system_instruction=system, max_output_tokens=max_tokens),
+        config=_gen_config(system, max_tokens),
     ):
+        last_chunk = chunk
         if chunk.text:
             yield chunk.text
+    if last_chunk is not None:
+        _log_usage("gen_stream", last_chunk)
 
 
 @functions_framework.http
@@ -366,5 +393,7 @@ def convo_live_generate_question(request):
         return Response(stream_with_context(gen_stream()), mimetype="text/plain; charset=utf-8",
                         headers=STREAM_HEADERS)
     except Exception as e:  # noqa: BLE001
-        logger.error(f"error: {e}\n{traceback.format_exc()}")
-        return (jsonify({"error": str(e)}), 500, CORS)
+        status = getattr(e, "code", None)
+        body = getattr(e, "response_json", None) or str(e)
+        logger.error(f"error (model={GEN_MODEL}, status={status}): {body}\n{traceback.format_exc()}")
+        return (jsonify({"error": str(e), "model": GEN_MODEL, "status": status, "body": body}), 500, CORS)

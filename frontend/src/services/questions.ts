@@ -73,7 +73,7 @@ export async function generateQuestion(
     )
   }
 
-  // The function streams plain question text — real Claude (Sonnet 5) tokens for the direct case, or the
+  // The function streams plain question text — real Gemini 3.8 Flash tokens for the direct case, or the
   // whole validated sentence for the alt case. Assemble it, surfacing chunks for a typewriter.
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
@@ -91,6 +91,9 @@ export async function generateQuestion(
     console.log('[generateQuestion] the first sentence left out the word; showing the rewrite:', full)
   }
   full = latestSentence(full).trim()
+  if (!full) {
+    throw new Error('Failed to generate question: empty response from generator')
+  }
 
   // Metadata is derived client-side: the client already knows `alt` from the Firestore doc,
   // so the function no longer returns requires_alternative/target_word.

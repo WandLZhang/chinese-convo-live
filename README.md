@@ -16,7 +16,7 @@ configured account, so a visitor cannot read any data).
 
 ```
         due/new word ──► generate ──► colloquial sentence + your life + last exchange
-                                         │  (Claude Sonnet 5, streamed)
+                                         │  (Gemini 3.8 Flash, LOW thinking, streamed)
    you reply ──► grade (Flash-Lite) ──► fluent? meaningful? + rewrite + jyutping/pinyin ──► reschedule (SRS)
                                          ▲
    personalization DB (context_entries) ┘  built hourly, server-side, from Calendar/Gmail/Drive/Signal
@@ -49,7 +49,7 @@ judgment. (So that 55-60% describes the *rejected* design, not the shipped app, 
 
 | Job | Choice | Why |
 |---|---|---|
-| Generation | **Claude Sonnet 5** (Vertex, AnthropicVertex, streamed) | most authentic colloquial register — 雪糕 not 冰淇淋, 擔保 used in its real vouch sense; top of an LLM-judge quality panel (4.21/5); TTFT ~0.6-0.8s |
+| Generation | **Gemini 3.8 Flash** (Vertex `google-genai`, `ThinkingLevel.LOW`, streamed) | best Gemini speed-and-authenticity balance in a 16-card dual-judge benchmark (3.88/5, 16/16 target hit, 5.79s p50 / 7.89s p95 TTFT; replaced Claude Sonnet 5 and Gemini 4 Neon) |
 | Grading + translation | **Gemini 3.5 Flash-Lite** (Vertex OpenAI-compatible endpoint) | fastest model serving: 92% meaningful-usage and 83% fluent agreement with gold labels on the curated set, ~0.8s per grade, ~0.5s to the first translated token |
 | Romanization | **ToJyutping / pypinyin** (libraries) | deterministic and instant — beats the LLM, especially jyutping tones |
 | Text-to-speech | **Cloud TTS Chirp 3 HD** (`yue-HK`, `cmn-CN`) | ~0.6s both languages; replaced Gemini native-audio (4-6s, garbled Cantonese) |
@@ -66,7 +66,7 @@ Gemini 3.5 Flash-Lite for grading and translation).
 ```
 frontend/                         Vite + React + TypeScript chat app (Firebase Hosting)
 functions/
-  convo_live_generate_question/   generate the colloquial sentence (Claude Sonnet 5, streamed)
+  convo_live_generate_question/   generate the colloquial sentence (Gemini 3.8 Flash, streamed)
   convo_live_evaluate_answer/     grade the answer + schedule next review (evaluate_answer,
                                     update_review_time — two handlers, one source)
   convo_live_generate_audio/      Cloud TTS Chirp 3 HD -> base64 WAV
