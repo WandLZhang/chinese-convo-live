@@ -37,11 +37,16 @@ CLAUDE_JUDGE_PROJECT = os.getenv("CLAUDE_JUDGE_PROJECT") or PROJECT_ID
 
 CANDIDATES = [
     {"id": "claude-sonnet-5", "vertex_id": "claude-sonnet-5", "family": "claude"},
+    {"id": "gemini-3.8-flash-low", "vertex_id": "gemini-3.8-flash", "family": "gemini", "thinking_level": "LOW"},
+    {"id": "gemini-4-carbon-low", "vertex_id": "gemini-4-carbon", "family": "gemini", "thinking_level": "LOW"},
+    {"id": "gemini-3.1-pro-b0", "vertex_id": "gemini-3.1-pro-preview", "family": "gemini", "thinking_budget": 0},
+    {"id": "gemini-3-flash-min", "vertex_id": "gemini-3-flash-preview", "family": "gemini", "thinking_level": "MINIMAL"},
+    {"id": "gemini-3-flash-b0", "vertex_id": "gemini-3-flash-preview", "family": "gemini", "thinking_budget": 0},
+    {"id": "gemini-3.6-flash-b0", "vertex_id": "gemini-3.6-flash", "family": "gemini", "thinking_budget": 0},
     {"id": "gemini-3.6-flash-min", "vertex_id": "gemini-3.6-flash", "family": "gemini", "thinking_level": "MINIMAL"},
     {"id": "gemini-3.6-flash-low", "vertex_id": "gemini-3.6-flash", "family": "gemini", "thinking_level": "LOW"},
     {"id": "gemini-3.5-lite-min", "vertex_id": "gemini-3.5-flash-lite", "family": "gemini", "thinking_level": "MINIMAL"},
     {"id": "gemini-3.5-lite-low", "vertex_id": "gemini-3.5-flash-lite", "family": "gemini", "thinking_level": "LOW"},
-    {"id": "gemini-3.8-flash-low", "vertex_id": "gemini-3.8-flash", "family": "gemini", "thinking_level": "LOW"},
     {"id": "gemini-4-hydrogen-low", "vertex_id": "gemini-4-hydrogen", "family": "gemini", "thinking_level": "LOW"},
     {"id": "gemini-4-neon-low", "vertex_id": "gemini-4-neon", "family": "gemini", "thinking_level": "LOW"},
 ]
@@ -252,6 +257,8 @@ def generate(model, system, nudge, max_tokens=MAX_TOKENS):
         gen_cfg = {"maxOutputTokens": max_tokens}
         if model.get("thinking_level"):
             gen_cfg["thinkingConfig"] = {"thinkingLevel": model["thinking_level"]}
+        elif "thinking_budget" in model:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": model["thinking_budget"]}
         body = {
             "systemInstruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": [{"text": nudge}]}],
