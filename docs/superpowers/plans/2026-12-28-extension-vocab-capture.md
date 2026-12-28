@@ -174,10 +174,10 @@
 
 ### Task 5: Live Deployment, Secret Provisioning & End-to-End Verification
 
-- [ ] **Step 1: Provision `convo-live-extension-token` in `wz-convo-live` Secret Manager and grant runtime SA `secretAccessor`**
-  - Save the generated token `chmod 600` at `~/.config/williszhang-secrets/convo_live_extension_token.txt` (never in any git repo).
-- [ ] **Step 2: Deploy `convo_live_add_vocab` and updated `convo_live_generate_question` to `wz-convo-live` (`us-east4`)**
-  - Verify `401` on unauthenticated `POST`, and `200` on authenticated test `POST` + clean up the test doc afterward (or verify real end-to-end write/read).
-- [ ] **Step 3: Build and deploy `chinese-convo-live` frontend to Firebase Hosting (`wz-chinese-convo-live.web.app`)**
+- [ ] **Step 1: Provision `convo-live-extension-token` in `<your-gcp-project>` Secret Manager and grant runtime SA `secretAccessor`**
+  - Save the generated token `chmod 600` in your local secrets folder (never in any git repo).
+- [ ] **Step 2: Deploy updated `convo_live_update_review_time` (handling `action: "add_vocab"`) and `convo_live_generate_question` to `<your-gcp-project>` (`us-east4`)**
+  - Verify `401` on unauthenticated `POST`, and `200` on authenticated test `POST` + clean up the test doc afterward.
+- [ ] **Step 3: Build and deploy `chinese-convo-live` frontend to Firebase Hosting**
 - [ ] **Step 4: Scan both repos for secrets and internal terms, and push to `origin`**
-- [ ] **Step 5: Write concise one-time Chrome extension load/setup instructions (or stage local helper) for Willis's Mac**
+- [ ] **Step 5: Provide one-time Chrome extension load/setup instructions**
