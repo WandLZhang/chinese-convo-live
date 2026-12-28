@@ -130,4 +130,29 @@ describe('createCardPrefetcher', () => {
     expect(hit!.question.question).toBe('用「顽固」造句。')
     expect(await hit!.audioPromise).toBeNull()
   })
+
+  it('passes saved original sentence from sourceMandarin to generateQuestion', async () => {
+    const vocabWithSource: VocabEntry = {
+      id: 'v4',
+      simplified: '沉沦',
+      mandarin: '我在沉沦的时候暴饮暴食',
+      cantonese: '',
+      sourceMandarin: {
+        sentence: '我在沉沦的时候暴饮暴食',
+        translation: 'I binged on food while sinking into despair.',
+        url: 'https://www.youtube.com/watch?v=3alTg3i7sw0',
+        title: 'The Idle Beauty',
+      },
+    }
+    const deps = makeDeps({
+      selectNextVocab: vi.fn(async () => ({ vocab: vocabWithSource })),
+    })
+    const prefetcher = createCardPrefetcher(deps)
+    prefetcher.start('mandarin', VOCAB_1.id, 'c1')
+    await prefetcher.take('mandarin', 'v4')
+
+    expect(deps.generateQuestion).toHaveBeenCalledWith(
+      expect.objectContaining({ exampleSentence: '我在沉沦的时候暴饮暴食' }),
+    )
+  })
 })

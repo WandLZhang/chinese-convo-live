@@ -34,4 +34,15 @@ describe('generateQuestion', () => {
     expect(res.question).toBe('你平时怎么栽培孩子？')
     expect(res.target_word).toBe('栽培')
   })
+
+  it('forwards exampleSentence to the generator when provided', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(streamResponse('你有没有沉沦过？'))
+    await generateQuestion({
+      word: '沉沦',
+      language: 'mandarin',
+      exampleSentence: '我在沉沦的时候暴饮暴食',
+    })
+    const body = JSON.parse(String(spy.mock.calls[0]?.[1]?.body))
+    expect(body.exampleSentence).toBe('我在沉沦的时候暴饮暴食')
+  })
 })

@@ -32,6 +32,8 @@ export interface GenerateQuestionParams {
   today?: string
   /** True only for the conversation's opening turn (gates personalization). */
   isOpener?: boolean
+  /** Original subtitle/webpage sentence saved with this word to anchor the sense being drilled. */
+  exampleSentence?: string
   /** Called for each streamed chunk with (chunk, fullSoFar) — drives the live typewriter. */
   onDelta?: (chunk: string, full: string) => void
 }
@@ -48,6 +50,7 @@ export async function generateQuestion(
     contextQuote = null,
     today,
     isOpener = false,
+    exampleSentence,
     onDelta,
   } = params
   const body = {
@@ -59,6 +62,7 @@ export async function generateQuestion(
     contextQuote,
     today,
     isOpener,
+    ...(exampleSentence ? { exampleSentence } : {}),
   }
   console.log('[generateQuestion] request payload:', body)
 

@@ -1,5 +1,5 @@
 import { Timestamp } from 'firebase/firestore'
-import type { ContextQuote, Language, QuestionData, VocabEntry } from '../types'
+import { vocabSourceFor, type ContextQuote, type Language, type QuestionData, type VocabEntry } from '../types'
 import { localDate, quoteFor, type ContextEntry } from './contextRepo'
 import type { AudioResponse, GenerateQuestionParams, QuestionResponse } from './questions'
 import type { FsTimestampData, Grade } from './scheduler'
@@ -99,6 +99,7 @@ export function createCardPrefetcher(deps: PrefetchDeps): CardPrefetcher {
             return null
           })
 
+        const savedSource = vocabSourceFor(vocab, language)
         const qResp = await deps.generateQuestion({
           word: vocab.simplified,
           alt,
@@ -108,6 +109,7 @@ export function createCardPrefetcher(deps: PrefetchDeps): CardPrefetcher {
           contextQuote,
           today: todayFn(),
           isOpener: false,
+          ...(savedSource ? { exampleSentence: savedSource.sentence } : {}),
         })
         if (myGen !== gen) return null
 

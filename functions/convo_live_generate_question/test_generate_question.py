@@ -47,6 +47,20 @@ class GenerateQuestionConfigTests(unittest.TestCase):
         self.assertIsNotNone(cfg.thinking_config)
         self.assertEqual(cfg.thinking_config.thinking_level, ThinkingLevel.LOW)
 
+    def test_build_prompt_includes_example_sentence_anchor_mandarin_and_cantonese(self):
+        prompt_m, _ = main.build_prompt(
+            "沉沦", None, "mandarin", "", "", example_sentence="我在沉沦的时候暴饮暴食"
+        )
+        self.assertIn("我在沉沦的时候暴饮暴食", prompt_m)
+
+        prompt_c, _ = main.build_prompt(
+            "沉沦", None, "cantonese", "", "", example_sentence="唔好再沉淪落去啦"
+        )
+        self.assertIn("唔好再沉淪落去啦", prompt_c)
+
+        prompt_plain, _ = main.build_prompt("沉沦", None, "mandarin", "", "")
+        self.assertNotIn("参考语境", prompt_plain)
+
 
 @unittest.skipUnless(os.getenv("RUN_LIVE_TESTS") == "1", "Set RUN_LIVE_TESTS=1 to hit live Vertex AI")
 class GenerateQuestionLiveTests(unittest.TestCase):

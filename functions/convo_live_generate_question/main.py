@@ -208,18 +208,21 @@ def topic_block(quote, today, language):
     return "\n".join(lines) + "\n"
 
 
-def build_prompt(word, alt, language, personal_context, conversation_context, quote=None, today=None):
+def build_prompt(word, alt, language, personal_context, conversation_context, quote=None, today=None, example_sentence=None):
     """One prompt for every turn: weave the SRS word (or its colloquial alt) into a natural,
     idiomatic sentence that fits the learner's life and the recent exchange. Statement or question
     — no '?' required. No turn-type branching; trust the model to connect things naturally.
     `quote` (a Signal message, see quote_block) replaces `personal_context` (a one-line summary from
-    the older entries) when present, and the prompt says whose news it is."""
+    the older entries) when present, and the prompt says whose news it is.
+    `example_sentence` (when saved from a show or webpage) anchors the sense/usage to practice."""
     sender = (quote or {}).get("sender") or "someone"
     mine = sender == "me"
+    ex = (example_sentence or "").strip()
     if language == "cantonese":
         word_t = converter.convert(word)  # traditional so output stays traditional
         target = alt if alt else word_t
         alt_note = f"（口語，即係書面語「{word_t}」）" if alt else ""
+        sense_note = f"參考語境（我之前喺呢句入面見過「{target}」）：「{ex}」。用同樣嘅意思同用法嚟寫。" if ex else ""
         recent = f"我哋啱啱傾緊：\n{conversation_context}\n" if conversation_context else ""
         if quote and quote.get("messages"):
             facts = topic_block(quote, today, language)
@@ -237,11 +240,12 @@ def build_prompt(word, alt, language, personal_context, conversation_context, qu
         else:
             facts = ""
             tie = "就算要拗個彎都要扣返啱啱傾嘅嘢（陳述句或問句都得）。"
-        prompt = (f"你幫緊我練廣東話。{recent}{facts}"
+        prompt = (f"你幫緊我練廣東話。{recent}{facts}{sense_note}"
                   f"寫一句你想問我或者同我講嘅、自然又地道嘅口語廣東話，句入面一定要用到「{target}」{alt_note}，"
                   f"{tie}淨係輸出嗰句，用繁體字，唔要jyutping、翻譯或者解釋。")
     else:
         target = word
+        sense_note = f"参考语境（我之前在这句话里看到过「{word}」）：「{ex}」。用同样的意思和用法来写。" if ex else ""
         recent = f"我们刚在聊：\n{conversation_context}\n" if conversation_context else ""
         if quote and quote.get("messages"):
             facts = topic_block(quote, today, language)
@@ -259,7 +263,7 @@ def build_prompt(word, alt, language, personal_context, conversation_context, qu
         else:
             facts = ""
             tie = "就算要绕个弯也要扣上刚聊的内容（陈述句或问句都行）。"
-        prompt = (f"你在帮我练普通话。{recent}{facts}"
+        prompt = (f"你在帮我练普通话。{recent}{facts}{sense_note}"
                   f"写一句你想问我或者跟我说的、自然又地道的口语普通话，句子里一定要用到「{word}」，"
                   f"{tie}只输出那一句，不要拼音、翻译或者解释。")
     return prompt, target
@@ -347,8 +351,10 @@ def convo_live_generate_question(request):
         # A Signal message as written (entries saved since 2026-11-23); older entries send only the summary.
         quote = req.get("contextQuote")
         quote = quote if isinstance(quote, dict) and (quote.get("text") or "").strip() else None
+        example_sentence = (req.get("exampleSentence") or "").strip() or None
         system, target = build_prompt(word, alt, language, personal_context, conversation_context,
-                                      quote=quote, today=req.get("today"))
+                                      quote=quote, today=req.get("today"),
+                                      example_sentence=example_sentence)
         max_tokens = MAX_TOKENS
         nudge = "開始。" if language == "cantonese" else "开始。"
         logger.info(f"word={word} alt={alt} language={language} target={target} "

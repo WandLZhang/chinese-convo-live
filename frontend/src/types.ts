@@ -18,6 +18,15 @@ export interface SrsCard {
   last?: FsTimestamp
 }
 
+/** Original subtitle or webpage sentence captured from the browser extension. */
+export interface VocabSource {
+  sentence: string
+  translation?: string
+  url?: string
+  title?: string
+  savedAt?: FsTimestamp
+}
+
 export interface VocabEntry {
   id: string
   simplified: string // the vocab word (simplified Chinese)
@@ -26,6 +35,8 @@ export interface VocabEntry {
   /** Precomputed colloquial word to use instead of `simplified` (Cantonese). Set by the
    *  audit only where Words.hk attests an alternative (~2% of vocab); absent = use the word. */
   alt?: string
+  sourceMandarin?: VocabSource
+  sourceCantonese?: VocabSource
   timestamp?: FsTimestamp
   nextReviewMandarin?: FsTimestamp | null
   nextReviewCantonese?: FsTimestamp | null
@@ -36,6 +47,11 @@ export interface VocabEntry {
   srsCantonese?: SrsCard
   // Per-language fields are also read dynamically (e.g. `nextReview${Lang}`).
   [key: string]: unknown
+}
+
+export function vocabSourceFor(vocab: VocabEntry, language: Language): VocabSource | undefined {
+  const src = language === 'cantonese' ? vocab.sourceCantonese : vocab.sourceMandarin
+  return src && typeof src.sentence === 'string' && src.sentence.trim() ? src : undefined
 }
 
 /** A Signal message as the generator gets it: who sent it, where, when, and the words as written. */

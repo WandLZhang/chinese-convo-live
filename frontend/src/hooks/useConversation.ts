@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Timestamp } from 'firebase/firestore'
-import type { ContextQuote, Language, QuestionData, VocabEntry } from '../types'
+import { vocabSourceFor, type ContextQuote, type Language, type QuestionData, type VocabEntry } from '../types'
 import { selectNextVocab, selectRandomVocab } from '../services/vocabRepo'
 import { generateQuestion, generateAudio } from '../services/questions'
 import { createCardPrefetcher } from '../services/prefetch'
@@ -120,6 +120,7 @@ export function useConversation({ language }: UseConversationArgs) {
           requires_alternative: language === 'cantonese' && !!alt,
           target_word: alt ?? vocab.simplified,
         }
+        const savedSource = vocabSourceFor(vocab, language)
         const resp = await generateQuestion({
           word: vocab.simplified,
           alt,
@@ -129,6 +130,7 @@ export function useConversation({ language }: UseConversationArgs) {
           contextQuote,
           today: localDate(new Date()),
           isOpener,
+          ...(savedSource ? { exampleSentence: savedSource.sentence } : {}),
           onDelta: (_chunk, full) => {
             const streaming = { ...base, question: full, audioLoading: true }
             currentQuestionRef.current = streaming
