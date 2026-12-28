@@ -1,8 +1,10 @@
 import functions_framework
 from flask import jsonify, request
-from google.cloud import firestore
+from google.cloud import firestore, secretmanager
 import google.auth
 import google.auth.transport.requests
+import hmac
+import opencc
 import requests
 import os
 from datetime import datetime, timezone
@@ -13,6 +15,11 @@ import srs
 
 # Initialize clients
 db = firestore.Client()
+_sm = None
+_cached_ext_token = None
+_t2s = opencc.OpenCC("t2s")
+EXTENSION_TOKEN_SECRET = os.getenv("EXTENSION_TOKEN_SECRET", "convo-live-extension-token")
+ALLOWED_LANGUAGES = ("mandarin", "cantonese")
 
 # --- Grading LLM: Gemini 3.5 Flash-Lite (Vertex OpenAI-compatible endpoint), the fastest model serving on
 # 2026-10-18 (~0.8s per grade). It replaced Grok, which Vertex stopped serving (grok-4.1-fast 404, then
@@ -244,14 +251,122 @@ def evaluate_answer(request):
         print(f'Traceback:\n{traceback.format_exc()}')
         return (jsonify({'error': str(e)}), 500, headers)
 
+def _expected_ext_token() -> str:
+    global _sm, _cached_ext_token
+    if _cached_ext_token:
+        return _cached_ext_token
+    env_tok = os.getenv("EXTENSION_TOKEN", "").strip()
+    if env_tok:
+        _cached_ext_token = env_tok
+        return _cached_ext_token
+    if _sm is None:
+        _sm = secretmanager.SecretManagerServiceClient()
+    name = f"projects/{LLM_PROJECT}/secrets/{EXTENSION_TOKEN_SECRET}/versions/latest"
+    resp = _sm.access_secret_version(name=name)
+    _cached_ext_token = resp.payload.data.decode("utf-8").strip()
+    return _cached_ext_token
+
+
+def verify_bearer(auth_header: str, expected: str) -> bool:
+    if not auth_header or not expected:
+        return False
+    parts = auth_header.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return False
+    return hmac.compare_digest(parts[1].strip(), expected)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def upsert_vocab(db_client, payload: dict, now: datetime) -> dict:
+    raw_word = str(payload.get("word") or "").strip()
+    language = str(payload.get("language") or "").strip().lower()
+    if not raw_word or len(raw_word) > 32:
+        raise ValueError("word is required (1-32 chars)")
+    if language not in ALLOWED_LANGUAGES:
+        raise ValueError("language must be 'mandarin' or 'cantonese'")
+
+    simplified = _t2s.convert(raw_word)
+    sentence = str(payload.get("sentence") or "").strip()[:500]
+    translation = str(payload.get("translation") or "").strip()[:500]
+    source_url = str(payload.get("sourceUrl") or "").strip()[:1000]
+    source_title = str(payload.get("sourceTitle") or "").strip()[:300]
+
+    cap = language.capitalize()
+    next_review_field = f"nextReview{cap}"
+    srs_field = f"srs{cap}"
+    mastered_field = f"mastered_{language}"
+    source_field = f"source{cap}"
+
+    source_entry = {
+        "sentence": sentence,
+        "translation": translation,
+        "url": source_url,
+        "title": source_title,
+        "savedAt": now,
+    }
+
+    vocab_col = db_client.collection("vocabulary")
+    existing_snap = next(vocab_col.where("simplified", "==", simplified).limit(1).stream(), None)
+
+    if existing_snap is not None:
+        existing_data = existing_snap.to_dict() or {}
+        existing_card = existing_data.get(srs_field)
+        update = {
+            next_review_field: now,
+            srs_field: srs.learning_card(existing_card if isinstance(existing_card, dict) else None),
+            mastered_field: False,
+        }
+        if sentence:
+            update[language] = sentence
+            update[source_field] = source_entry
+        elif source_url or source_title or translation:
+            prev_src = dict(existing_data.get(source_field) or {})
+            prev_src.update({k: v for k, v in source_entry.items() if v})
+            update[source_field] = prev_src
+        vocab_col.document(existing_snap.id).update(update)
+        return {
+            "success": True,
+            "id": existing_snap.id,
+            "simplified": simplified,
+            "language": language,
+            "created": False,
+            "nextReview": _ts(now),
+        }
+
+    doc_ref = vocab_col.document()
+    new_doc = {
+        "simplified": simplified,
+        "mandarin": sentence if language == "mandarin" else "",
+        "cantonese": sentence if language == "cantonese" else "",
+        "timestamp": now,
+        next_review_field: now,
+        srs_field: srs.learning_card(None),
+        mastered_field: False,
+    }
+    if sentence or source_url or source_title or translation:
+        new_doc[source_field] = source_entry
+    doc_ref.set(new_doc)
+    return {
+        "success": True,
+        "id": doc_ref.id,
+        "simplified": simplified,
+        "language": language,
+        "created": True,
+        "nextReview": _ts(now),
+    }
+
+
 @functions_framework.http
 def update_review_time(request):
-    """Endpoint to update review time after manual adjustment"""
+    """Update review time, or (when action == 'add_vocab') add/schedule a captured word with Bearer auth."""
     if request.method == 'OPTIONS':
         headers = {
             'Access-Control-Allow-Origin': '*',
             'Access-Control-Allow-Methods': 'POST',
-            'Access-Control-Allow-Headers': 'Content-Type',
+            'Access-Control-Allow-Headers': 'Content-Type, Authorization',
             'Access-Control-Max-Age': '3600'
         }
         return ('', 204, headers)
@@ -259,7 +374,25 @@ def update_review_time(request):
     headers = {'Access-Control-Allow-Origin': '*'}
 
     try:
-        request_json = request.get_json()
+        request_json = request.get_json(silent=True) or {}
+        if request_json.get('action') == 'add_vocab' or ('word' in request_json and 'docId' not in request_json):
+            try:
+                expected = _expected_ext_token()
+            except Exception as e:
+                print(f"add_vocab auth secret load failed: {e}")
+                return (jsonify({'error': 'server auth config unavailable'}), 500, headers)
+            if not verify_bearer(request.headers.get('Authorization', ''), expected):
+                print("add_vocab: unauthorized request rejected")
+                return (jsonify({'error': 'unauthorized'}), 401, headers)
+            print(f"add_vocab request: {json.dumps(request_json, ensure_ascii=False)}")
+            try:
+                result = upsert_vocab(db, request_json, _utcnow())
+            except ValueError as ve:
+                print(f"add_vocab bad request: {ve}")
+                return (jsonify({'error': str(ve)}), 400, headers)
+            print(f"add_vocab response: {json.dumps(result, ensure_ascii=False)}")
+            return (jsonify(result), 200, headers)
+
         print(f"Request JSON: {json.dumps(request_json, ensure_ascii=False)}")
         doc_id = request_json.get('docId')
         language = request_json.get('language')

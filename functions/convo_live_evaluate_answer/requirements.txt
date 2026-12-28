@@ -1,6 +1,8 @@
 functions-framework==3.*
 google-cloud-firestore==2.15.0
+google-cloud-secret-manager==2.*
 google-auth==2.*
+opencc-python-reimplemented==0.1.7
 requests==2.*
 flask==3.0.2
 tzdata

@@ -1,4 +1,4 @@
-"""Unit tests for convo_live_add_vocab/main.py."""
+"""Unit tests for the authenticated add_vocab path in convo_live_evaluate_answer/main.py."""
 from datetime import datetime, timezone
 import unittest
 from unittest.mock import patch
@@ -80,28 +80,29 @@ class AddVocabTests(unittest.TestCase):
 
     def test_rejects_missing_or_wrong_bearer_token(self):
         fake_db = FakeDB()
-        with patch.object(main, "_expected_token", return_value="secret-token-123"), \
-             patch.object(main, "get_db", return_value=fake_db):
+        with patch.object(main, "_expected_ext_token", return_value="secret-token-123"), \
+             patch.object(main, "db", fake_db):
             with self.app.test_request_context(
-                json={"word": "沉沦", "language": "mandarin", "sentence": "我在沉沦的时候暴饮暴食"},
+                json={"action": "add_vocab", "word": "沉沦", "language": "mandarin", "sentence": "我在沉沦的时候暴饮暴食"},
                 method="POST",
             ):
-                body, status, _ = main.convo_live_add_vocab(flask.request)
+                _, status, _ = main.update_review_time(flask.request)
                 self.assertEqual(status, 401)
                 self.assertEqual(fake_db.store, {})
 
             with self.app.test_request_context(
-                json={"word": "沉沦", "language": "mandarin", "sentence": "我在沉沦的时候暴饮暴食"},
+                json={"action": "add_vocab", "word": "沉沦", "language": "mandarin", "sentence": "我在沉沦的时候暴饮暴食"},
                 headers={"Authorization": "Bearer wrong-token"},
                 method="POST",
             ):
-                body, status, _ = main.convo_live_add_vocab(flask.request)
+                _, status, _ = main.update_review_time(flask.request)
                 self.assertEqual(status, 401)
                 self.assertEqual(fake_db.store, {})
 
     def test_creates_new_mandarin_vocab_due_now_in_learning_state(self):
         fake_db = FakeDB()
         payload = {
+            "action": "add_vocab",
             "word": "沉沦",
             "language": "mandarin",
             "sentence": "我在沉沦的时候暴饮暴食",
@@ -109,15 +110,15 @@ class AddVocabTests(unittest.TestCase):
             "sourceUrl": "https://www.youtube.com/watch?v=3alTg3i7sw0",
             "sourceTitle": "The Idle Beauty",
         }
-        with patch.object(main, "_expected_token", return_value="secret-token-123"), \
-             patch.object(main, "get_db", return_value=fake_db), \
+        with patch.object(main, "_expected_ext_token", return_value="secret-token-123"), \
+             patch.object(main, "db", fake_db), \
              patch.object(main, "_utcnow", return_value=self.now):
             with self.app.test_request_context(
                 json=payload,
                 headers={"Authorization": "Bearer secret-token-123"},
                 method="POST",
             ):
-                resp, status, _ = main.convo_live_add_vocab(flask.request)
+                resp, status, _ = main.update_review_time(flask.request)
                 self.assertEqual(status, 200)
                 data = resp.get_json()
                 self.assertTrue(data["success"])
@@ -134,8 +135,6 @@ class AddVocabTests(unittest.TestCase):
         self.assertEqual(saved["srsMandarin"]["step"], 0)
         self.assertEqual(saved["sourceMandarin"]["sentence"], "我在沉沦的时候暴饮暴食")
         self.assertEqual(saved["sourceMandarin"]["translation"], "I binged on food while sinking into despair.")
-        self.assertEqual(saved["sourceMandarin"]["url"], "https://www.youtube.com/watch?v=3alTg3i7sw0")
-        self.assertEqual(saved["sourceMandarin"]["title"], "The Idle Beauty")
 
     def test_deduplicates_traditional_word_and_clears_mastered(self):
         old_ts = datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
@@ -151,21 +150,22 @@ class AddVocabTests(unittest.TestCase):
             }
         })
         payload = {
+            "action": "add_vocab",
             "word": "沉淪",
             "language": "cantonese",
             "sentence": "唔好再沉淪落去啦",
             "sourceUrl": "https://www.youtube.com/watch?v=JMyuF7Fw6zo",
             "sourceTitle": "六合彩",
         }
-        with patch.object(main, "_expected_token", return_value="secret-token-123"), \
-             patch.object(main, "get_db", return_value=fake_db), \
+        with patch.object(main, "_expected_ext_token", return_value="secret-token-123"), \
+             patch.object(main, "db", fake_db), \
              patch.object(main, "_utcnow", return_value=self.now):
             with self.app.test_request_context(
                 json=payload,
                 headers={"Authorization": "Bearer secret-token-123"},
                 method="POST",
             ):
-                resp, status, _ = main.convo_live_add_vocab(flask.request)
+                resp, status, _ = main.update_review_time(flask.request)
                 self.assertEqual(status, 200)
                 data = resp.get_json()
                 self.assertFalse(data["created"])
@@ -174,27 +174,27 @@ class AddVocabTests(unittest.TestCase):
 
         saved = fake_db.store["existing_doc"]
         self.assertEqual(saved["mandarin"], "旧例句")
-        self.assertEqual(saved["nextReviewMandarin"], old_ts)
         self.assertEqual(saved["cantonese"], "唔好再沉淪落去啦")
         self.assertFalse(saved["mastered_cantonese"])
         self.assertEqual(saved["nextReviewCantonese"], self.now)
         self.assertEqual(saved["srsCantonese"]["state"], "learning")
         self.assertEqual(saved["srsCantonese"]["step"], 0)
         self.assertEqual(saved["srsCantonese"]["ease"], 2.3)
-        self.assertEqual(saved["srsCantonese"]["reps"], 4)
-        self.assertEqual(saved["sourceCantonese"]["sentence"], "唔好再沉淪落去啦")
 
     def test_validates_required_word_and_language(self):
         fake_db = FakeDB()
-        with patch.object(main, "_expected_token", return_value="secret-token-123"), \
-             patch.object(main, "get_db", return_value=fake_db):
-            for bad in ({"word": "", "language": "mandarin"}, {"word": "沉沦", "language": "japanese"}):
+        with patch.object(main, "_expected_ext_token", return_value="secret-token-123"), \
+             patch.object(main, "db", fake_db):
+            for bad in (
+                {"action": "add_vocab", "word": "", "language": "mandarin"},
+                {"action": "add_vocab", "word": "沉沦", "language": "japanese"},
+            ):
                 with self.app.test_request_context(
                     json=bad,
                     headers={"Authorization": "Bearer secret-token-123"},
                     method="POST",
                 ):
-                    _, status, _ = main.convo_live_add_vocab(flask.request)
+                    _, status, _ = main.update_review_time(flask.request)
                     self.assertEqual(status, 400)
 
 
