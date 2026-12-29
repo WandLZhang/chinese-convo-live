@@ -226,22 +226,23 @@ def build_prompt(word, alt, language, personal_context, conversation_context, qu
         recent = f"我哋啱啱傾緊：\n{conversation_context}\n" if conversation_context else ""
         if quote and quote.get("messages"):
             facts = topic_block(quote, today, language)
-            tie = ("就算要拗個彎都要扣返呢段對話同啱啱傾嘅嘢（陳述句或問句都得）。"
-                   "對話入面邊個講咗乜要分清楚，唔好將人哋講嘅嘢或者人哋嘅事當咗係我嘅。")
+            tie = (f"如果「{target}」嘅意思同語氣啱傾呢段對話，先順手輕輕扣一筆；唔夾就唔好夾硬拉關係，直接講啱呢個詞嘅話題就得（陳述句或問句都得）。"
+                   "如果提到對話入面嘅事，邊個講咗乜要分清楚，唔好將人哋嘅事當咗係我嘅。")
         elif quote:
             facts = quote_block(quote, today, language)
-            tie = "就算要拗個彎都要扣返呢條訊息同啱啱傾嘅嘢（陳述句或問句都得）。" + (
+            tie = (f"如果「{target}」嘅意思同語氣啱傾呢條訊息，先順手輕輕扣一筆；唔夾就唔好夾硬拉關係，直接講啱呢個詞嘅話題就得（陳述句或問句都得）。" + (
                 "呢條訊息係我自己發嘅。" if mine else
-                f"訊息係{sender}講嘅，提起嗰陣要講清楚係邊個講、邊個做，唔好將人哋嘅事當咗係我嘅。")
+                f"如果提到訊息入面嘅事，訊息係{sender}講嘅，要講清楚係邊個講、邊個做，唔好將人哋嘅事當咗係我嘅。"))
         elif personal_context:  # a one-line summary from an older entry; it may be someone else's news
             facts = f"我最近知道嘅一件事（未必係我自己嘅事）：\n{personal_context}\n"
-            tie = ("就算要拗個彎都要扣返呢件事同啱啱傾嘅嘢（陳述句或問句都得）。"
-                   "講到呢件事要講清楚係邊個嘅事，唔好將人哋嘅事當咗係我嘅。")
+            tie = (f"如果「{target}」嘅意思同語氣啱傾呢件事，先順手輕輕扣一筆；唔夾就唔好夾硬拉關係，直接講啱呢個詞嘅話題就得（陳述句或問句都得）。"
+                   "如果提到呢件事，要講清楚係邊個嘅事，唔好將人哋嘅事當咗係我嘅。")
         else:
             facts = ""
-            tie = "就算要拗個彎都要扣返啱啱傾嘅嘢（陳述句或問句都得）。"
+            tie = "自然咁接住啱啱傾嘅嘢，唔夾就直接開一句新話題（陳述句或問句都得）。"
         prompt = (f"你幫緊我練廣東話。{recent}{facts}{sense_note}"
-                  f"寫一句你想問我或者同我講嘅、自然又地道嘅口語廣東話，句入面一定要用到「{target}」{alt_note}，"
+                  f"寫一句簡短、自然又地道嘅口語廣東話（約15至28字，最多唔超過30字，一兩個短分句就夠，千祈唔好寫成長段或者鋪陳一大輪背景），"
+                  f"句入面一定要自然、準確咁用到「{target}」{alt_note}，語氣同場合要符合呢個詞本身嘅用法（唔好生硬咁加「有啲」去弱化嚴重嘅詞）。"
                   f"{tie}淨係輸出嗰句，用繁體字，唔要jyutping、翻譯或者解釋。")
     else:
         target = word
@@ -249,22 +250,23 @@ def build_prompt(word, alt, language, personal_context, conversation_context, qu
         recent = f"我们刚在聊：\n{conversation_context}\n" if conversation_context else ""
         if quote and quote.get("messages"):
             facts = topic_block(quote, today, language)
-            tie = ("就算要绕个弯也要扣上这段对话和刚聊的内容（陈述句或问句都行）。"
-                   "对话里谁说了什么要分清楚，别把别人的话或别人的事安到我头上。")
+            tie = (f"如果「{word}」的意思和语气适合聊这段对话，再顺带提一句；不搭就别硬凑，直接说适合这个词的话题就行（陈述句或问句都行）。"
+                   "如果提到对话里的事，谁说了什么要分清楚，别把别人的事安到我头上。")
         elif quote:
             facts = quote_block(quote, today, language)
-            tie = "就算要绕个弯也要扣上这条消息和刚聊的内容（陈述句或问句都行）。" + (
+            tie = (f"如果「{word}」的意思和语气适合聊这条消息，再顺带提一句；不搭就别硬凑，直接说适合这个词的话题就行（陈述句或问句都行）。" + (
                 "这条消息是我自己发的。" if mine else
-                f"消息是{sender}发的，提到的时候要说清楚是谁说的、谁做的，别把别人的事安到我头上。")
+                f"如果提到消息里的事，消息是{sender}发的，要说清楚是谁说的、谁做的，别把别人的事安到我头上。"))
         elif personal_context:  # a one-line summary from an older entry; it may be someone else's news
             facts = f"我最近知道的一件事（不一定是我自己的事）：\n{personal_context}\n"
-            tie = ("就算要绕个弯也要扣上这件事和刚聊的内容（陈述句或问句都行）。"
-                   "提到这件事要说清楚是谁的事，别把别人的事安到我头上。")
+            tie = (f"如果「{word}」的意思和语气适合聊这件事，再顺带提一句；不搭就别硬凑，直接说适合这个词的话题就行（陈述句或问句都行）。"
+                   "如果提到这件事，要说清楚是谁的事，别把别人的事安到我头上。")
         else:
             facts = ""
-            tie = "就算要绕个弯也要扣上刚聊的内容（陈述句或问句都行）。"
+            tie = "自然接上刚聊的内容，不搭就直接开个新话题（陈述句或问句都行）。"
         prompt = (f"你在帮我练普通话。{recent}{facts}{sense_note}"
-                  f"写一句你想问我或者跟我说的、自然又地道的口语普通话，句子里一定要用到「{word}」，"
+                  f"写一句简短、自然又地道的口语普通话（约15到28个字，最多不超过30个字，一两个短分句就行，千万别写成长段落或铺垫一大堆背景），"
+                  f"句子里一定要自然、准确地用到「{word}」，语气和场合要符合这个词原本的用法（别生硬地加「有点」去弱化严肃的词）。"
                   f"{tie}只输出那一句，不要拼音、翻译或者解释。")
     return prompt, target
 
@@ -302,9 +304,9 @@ def _gen_rewrite(system, nudge, first, target, language, max_tokens):
     """One more try when a sentence left out the target word: show the model its sentence, name the word."""
     if not first.strip():
         return _gen_full(system, nudge, max_tokens)
-    ask = (f"頭先嗰句冇用到「{target}」。重新寫過一句，句入面一定要原樣出現「{target}」，其他要求照舊。淨係輸出嗰句。"
+    ask = (f"頭先嗰句冇用到「{target}」。重新寫過一句簡短口語（唔超過30字），句入面一定要自然咁原樣出現「{target}」。淨係輸出嗰句。"
            if language == "cantonese" else
-           f"刚才那句没有用到「{target}」。重新写一句，句子里一定要原样出现「{target}」，其他要求不变。只输出那一句。")
+           f"刚才那句没有用到「{target}」。重新写一句简短口语（不超过30个字），句子里一定要自然地原样出现「{target}」。只输出那一句。")
     resp = _client.models.generate_content(
         model=GEN_MODEL,
         contents=[

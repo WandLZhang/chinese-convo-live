@@ -16,10 +16,12 @@ import {
   gradeWord,
   markWordMastered,
   previewGrades,
+  toGradePreview,
   updateReviewTime,
   GRADE_NAMES,
   type AnswerEvaluation,
   type Grade,
+  type GradePreview,
 } from '../services/scheduler'
 import { relativeDue } from '../services/srs'
 
@@ -30,7 +32,7 @@ export interface AssistantTurn {
   question: QuestionData | null // null while generating (renders a shimmer)
   isOpener: boolean
   sourceContext?: ContextEntry // the message or fact this sentence was built from (paperclip reveal)
-  grades?: Partial<Record<Grade, Date>> // when each Anki button would bring the word back (button labels)
+  grades?: GradePreview // when each Anki button would bring the word back, anchored to the preview clock
 }
 export interface UserTurn {
   id: string
@@ -258,11 +260,8 @@ export function useConversation({ language }: UseConversationArgs) {
 
       // The Anki buttons' interval labels load while the sentence streams.
       previewGrades(vocab.id, language)
-        .then((options) => {
-          const grades = Object.fromEntries(
-            Object.entries(options).map(([g, t]) => [g, new Timestamp(t.seconds, t.nanoseconds).toDate()]),
-          ) as Partial<Record<Grade, Date>>
-          patchTurn(turnId, { grades } as Partial<AssistantTurn>)
+        .then((res) => {
+          patchTurn(turnId, { grades: toGradePreview(res, new Date()) } as Partial<AssistantTurn>)
         })
         .catch((err) => console.warn('[conversation] grade preview failed:', err))
       try {
@@ -380,9 +379,12 @@ export function useConversation({ language }: UseConversationArgs) {
       try {
         const res = await gradeWord(vocab.id, language, grade)
         const due = new Timestamp(res.nextReview.seconds, res.nextReview.nanoseconds).toDate()
+        const asOf = res.serverNow
+          ? new Timestamp(res.serverNow.seconds, res.serverNow.nanoseconds).toDate()
+          : new Date()
         setTurns((prev) => [
           ...prev,
-          { id: uid(), role: 'system', text: `${GRADE_NAMES[grade]} · next review ${relativeDue(due, new Date())}` },
+          { id: uid(), role: 'system', text: `${GRADE_NAMES[grade]} · next review ${relativeDue(due, asOf)}` },
         ])
       } catch (err) {
         console.error('[conversation] grade failed:', err)

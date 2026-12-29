@@ -182,7 +182,7 @@ def evaluate_answer(request):
                 options = {g: _ts(srs.schedule(card, g, now, due_before)[1]) for g in BUTTONS}
                 print(json.dumps({'preview': options, 'card': card, 'due_before': due_before},
                                  default=str, ensure_ascii=False))
-                return (jsonify({'success': True, 'options': options}), 200, headers)
+                return (jsonify({'success': True, 'options': options, 'serverNow': _ts(now)}), 200, headers)
             if button not in BUTTONS:
                 return (jsonify({'error': f'grade must be one of {", ".join(BUTTONS)}'}), 400, headers)
             new_card, next_review = srs.schedule(card, button, now, due_before)
@@ -191,7 +191,7 @@ def evaluate_answer(request):
                               'card_after': new_card, 'next_review': next_review},
                              indent=2, default=str, ensure_ascii=False))
             doc_ref.update({next_review_field: next_review, srs_field: new_card})
-            return (jsonify({'success': True, 'grade': button, 'nextReview': _ts(next_review)}), 200, headers)
+            return (jsonify({'success': True, 'grade': button, 'nextReview': _ts(next_review), 'serverNow': _ts(now)}), 200, headers)
 
         vocab_data = dict(raw)
         # Convert Firestore timestamps to ISO format strings

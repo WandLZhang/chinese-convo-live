@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
-import { vocabSourceFor, type Language } from '../types'
+import type { Language } from '../types'
 import type { AssistantTurn, Turn, UserTurn } from '../hooks/useConversation'
 import TtsButton from './TtsButton'
 import CritiquePanel from './CritiquePanel'
 import TappableText from './TappableText'
 import { translateSentence } from '../services/translate'
 import { tapHitsWord } from '../services/dict'
-import { GRADES, GRADE_NAMES, type Grade } from '../services/scheduler'
+import { GRADES, GRADE_NAMES, type Grade, type GradePreview } from '../services/scheduler'
 import { buttonLabel } from '../services/srs'
 import type { ContextEntry } from '../services/contextRepo'
 
@@ -123,8 +123,6 @@ function AssistantBubble({
   const [translation, setTranslation] = useState('')
   const [translating, setTranslating] = useState(false)
   const [showContext, setShowContext] = useState(false)
-  const savedSource = vocabSourceFor(turn.vocab, language)
-  const [showSavedSource, setShowSavedSource] = useState(true)
 
   // The struggle face rises only for a tap on the target word, in either script. Looking up some
   // other word in the sentence doesn't mean you didn't know the one being drilled.
@@ -184,37 +182,7 @@ function AssistantBubble({
             <span className="material-symbols-outlined">attach_file</span>
           </button>
         )}
-        {savedSource && (
-          <button
-            type="button"
-            className={`chip-icon ${showSavedSource ? 'active' : ''}`}
-            onClick={() => setShowSavedSource((v) => !v)}
-            title="Original sentence where you saved this word"
-            aria-label="Toggle saved original sentence"
-          >
-            <span className="material-symbols-outlined">bookmark</span>
-          </button>
-        )}
       </div>
-
-      {savedSource && showSavedSource && (
-        <div className="vocab-origin">
-          <span className="vocab-origin-sentence chinese-text">{savedSource.sentence}</span>
-          {savedSource.translation && (
-            <span className="vocab-origin-translation">{savedSource.translation}</span>
-          )}
-          {savedSource.url && (
-            <a
-              className="context-link"
-              href={savedSource.url}
-              target="_blank"
-              rel="noreferrer"
-            >
-              {savedSource.title || savedSource.url}
-            </a>
-          )}
-        </div>
-      )}
 
       {q ? (
         <div className="assistant-row">
@@ -260,15 +228,14 @@ function GradeBar({
   grades,
   onGrade,
 }: {
-  grades?: Partial<Record<Grade, Date>>
+  grades?: GradePreview
   onGrade?: (grade: Grade) => void
 }) {
-  const now = new Date()
   return (
     <div className="grade-bar" role="group" aria-label="Grade this word like Anki">
       {GRADES.map((g) => {
-        const due = grades?.[g]
-        const label = due ? buttonLabel(due, now) : '…'
+        const due = grades?.options?.[g]
+        const label = due && grades ? buttonLabel(due, grades.asOf) : '…'
         return (
           <button
             key={g}

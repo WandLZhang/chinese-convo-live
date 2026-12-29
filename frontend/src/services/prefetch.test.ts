@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { createCardPrefetcher, type PrefetchDeps } from './prefetch'
+import { buttonLabel } from './srs'
 import type { ContextEntry } from './contextRepo'
 import type { QuestionResponse } from './questions'
 import type { VocabEntry } from '../types'
@@ -28,7 +29,12 @@ function makeDeps(overrides: Partial<PrefetchDeps> = {}): PrefetchDeps {
     })),
     generateAudio: vi.fn(async () => ({ audio: 'BASE64_WAV' })),
     previewGrades: vi.fn(async () => ({
-      good: { seconds: 1800000000, nanoseconds: 0 },
+      options: {
+        again: { seconds: 1800000060, nanoseconds: 0 },
+        hard: { seconds: 1800000330, nanoseconds: 0 },
+        good: { seconds: 1800000600, nanoseconds: 0 },
+      },
+      serverNow: { seconds: 1800000000, nanoseconds: 0 },
     })),
     today: () => '2026-12-13',
     ...overrides,
@@ -49,7 +55,18 @@ describe('createCardPrefetcher', () => {
     expect(hit!.sourceContext?.id).toBe('c2')
     expect(hit!.contextEntryIds).toEqual(['c2'])
     expect(await hit!.audioPromise).toBe('BASE64_WAV')
-    expect(await hit!.gradesPromise).toEqual({ good: new Date(1800000000 * 1000) })
+    const preview = await hit!.gradesPromise
+    expect(preview).toEqual({
+      options: {
+        again: new Date(1800000060 * 1000),
+        hard: new Date(1800000330 * 1000),
+        good: new Date(1800000600 * 1000),
+      },
+      asOf: new Date(1800000000 * 1000),
+    })
+    // Interval labels stay anchored to preview.asOf even if the card renders minutes after prefetching
+    expect(buttonLabel(preview!.options.hard!, preview!.asOf)).toBe('<6m')
+    expect(buttonLabel(preview!.options.good!, preview!.asOf)).toBe('<10m')
 
     // Excluded current vocab and current context when prefetching
     expect(deps.selectNextVocab).toHaveBeenCalledWith('mandarin', new Set(['v1']))

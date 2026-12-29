@@ -1,3 +1,4 @@
+import { Timestamp } from 'firebase/firestore'
 import type { Language } from '../types'
 import { functionBase } from './firebase'
 
@@ -67,11 +68,33 @@ export async function evaluateAnswer(
   return data
 }
 
+export interface PreviewGradesResponse {
+  options: Partial<Record<Grade, FsTimestampData>>
+  serverNow?: FsTimestampData
+}
+
+export interface GradePreview {
+  options: Partial<Record<Grade, Date>>
+  asOf: Date
+}
+
+export function toGradePreview(res: PreviewGradesResponse, fallbackNow: Date = new Date()): GradePreview {
+  const options = Object.fromEntries(
+    Object.entries(res.options)
+      .filter((e): e is [string, FsTimestampData] => e[1] != null)
+      .map(([g, t]) => [g, new Timestamp(t.seconds, t.nanoseconds).toDate()]),
+  ) as Partial<Record<Grade, Date>>
+  const asOf = res.serverNow
+    ? new Timestamp(res.serverNow.seconds, res.serverNow.nanoseconds).toDate()
+    : fallbackNow
+  return { options, asOf }
+}
+
 /** The due time each Anki button would give the word now, for the labels under the sentence. Writes nothing. */
 export async function previewGrades(
   docId: string,
   language: Language,
-): Promise<Record<Grade, FsTimestampData>> {
+): Promise<PreviewGradesResponse> {
   const body = { docId, language, preview: true }
   console.log('[previewGrades] request payload:', body)
   const response = await fetch(EVALUATE_URL, {
@@ -83,9 +106,9 @@ export async function previewGrades(
     const err = await response.json().catch(() => ({ error: 'Unknown error' }))
     throw new Error(`Failed to preview grades: ${err.error || response.statusText}`)
   }
-  const data = (await response.json()) as { options: Record<Grade, FsTimestampData> }
+  const data = (await response.json()) as PreviewGradesResponse
   console.log('[previewGrades] response:', data)
-  return data.options
+  return data
 }
 
 /** Grade the word with one Anki button: scheduled the way Anki would, with no reply to grade. */
@@ -93,7 +116,7 @@ export async function gradeWord(
   docId: string,
   language: Language,
   grade: Grade,
-): Promise<{ grade: Grade; nextReview: FsTimestampData }> {
+): Promise<{ grade: Grade; nextReview: FsTimestampData; serverNow?: FsTimestampData }> {
   const body = { docId, language, grade }
   console.log('[gradeWord] request payload:', body)
   const response = await fetch(EVALUATE_URL, {
@@ -105,7 +128,7 @@ export async function gradeWord(
     const err = await response.json().catch(() => ({ error: 'Unknown error' }))
     throw new Error(`Failed to grade the word: ${err.error || response.statusText}`)
   }
-  const data = (await response.json()) as { grade: Grade; nextReview: FsTimestampData }
+  const data = (await response.json()) as { grade: Grade; nextReview: FsTimestampData; serverNow?: FsTimestampData }
   console.log('[gradeWord] response:', data)
   return data
 }

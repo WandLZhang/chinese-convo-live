@@ -358,6 +358,34 @@ class AddVocabTests(unittest.TestCase):
                 self.assertFalse(resp.get_json()["created"])
                 llm_mock.assert_not_called()
 
+    def test_preview_and_grade_include_server_now_matching_interval(self):
+        fake_db = FakeDB({
+            "doc_1": {"simplified": "空难", "mandarin": "例句", "cantonese": ""},
+        })
+        with patch.object(main, "db", fake_db):
+            with self.app.test_request_context(
+                json={"docId": "doc_1", "language": "mandarin", "preview": True},
+                method="POST",
+            ):
+                resp, status, _ = main.evaluate_answer(flask.request)
+                self.assertEqual(status, 200)
+                data = resp.get_json()
+                self.assertIn("serverNow", data)
+                diff_good = data["options"]["good"]["seconds"] - data["serverNow"]["seconds"]
+                diff_hard = data["options"]["hard"]["seconds"] - data["serverNow"]["seconds"]
+                self.assertEqual(diff_good, 600)
+                self.assertEqual(diff_hard, 330)
+
+            with self.app.test_request_context(
+                json={"docId": "doc_1", "language": "mandarin", "grade": "hard"},
+                method="POST",
+            ):
+                resp, status, _ = main.evaluate_answer(flask.request)
+                self.assertEqual(status, 200)
+                data = resp.get_json()
+                self.assertIn("serverNow", data)
+                self.assertEqual(data["nextReview"]["seconds"] - data["serverNow"]["seconds"], 330)
+
 
 if __name__ == "__main__":
     unittest.main()

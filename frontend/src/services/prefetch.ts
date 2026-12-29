@@ -1,8 +1,7 @@
-import { Timestamp } from 'firebase/firestore'
 import { vocabSourceFor, type ContextQuote, type Language, type QuestionData, type VocabEntry } from '../types'
 import { localDate, quoteFor, type ContextEntry } from './contextRepo'
 import type { AudioResponse, GenerateQuestionParams, QuestionResponse } from './questions'
-import type { FsTimestampData, Grade } from './scheduler'
+import { toGradePreview, type GradePreview, type PreviewGradesResponse } from './scheduler'
 import type { NextVocabResult } from './vocabRepo'
 
 export interface PrefetchedCard {
@@ -12,7 +11,7 @@ export interface PrefetchedCard {
   sourceContext?: ContextEntry
   contextEntryIds: string[]
   audioPromise: Promise<string | null>
-  gradesPromise: Promise<Partial<Record<Grade, Date>> | null>
+  gradesPromise: Promise<GradePreview | null>
 }
 
 export interface PrefetchDeps {
@@ -20,7 +19,7 @@ export interface PrefetchDeps {
   pickContext: (language: Language, n?: number, excludeIds?: Set<string>) => Promise<ContextEntry[]>
   generateQuestion: (params: GenerateQuestionParams) => Promise<QuestionResponse>
   generateAudio: (sentence: string, language: Language) => Promise<AudioResponse>
-  previewGrades: (docId: string, language: Language) => Promise<Partial<Record<Grade, FsTimestampData>>>
+  previewGrades: (docId: string, language: Language) => Promise<PreviewGradesResponse>
   today?: () => string
 }
 
@@ -84,16 +83,9 @@ export function createCardPrefetcher(deps: PrefetchDeps): CardPrefetcher {
         const alt =
           language === 'cantonese' && typeof vocab.alt === 'string' ? vocab.alt : null
 
-        const gradesPromise: Promise<Partial<Record<Grade, Date>> | null> = deps
+        const gradesPromise: Promise<GradePreview | null> = deps
           .previewGrades(vocab.id, language)
-          .then(
-            (options) =>
-              Object.fromEntries(
-                Object.entries(options)
-                  .filter((e): e is [string, FsTimestampData] => e[1] != null)
-                  .map(([g, t]) => [g, new Timestamp(t.seconds, t.nanoseconds).toDate()]),
-              ) as Partial<Record<Grade, Date>>,
-          )
+          .then((res) => toGradePreview(res, new Date()))
           .catch((err) => {
             console.warn('[prefetch] grade preview failed:', err)
             return null

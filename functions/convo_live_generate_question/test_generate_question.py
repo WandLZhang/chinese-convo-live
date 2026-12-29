@@ -60,6 +60,12 @@ class GenerateQuestionConfigTests(unittest.TestCase):
 
         prompt_plain, _ = main.build_prompt("沉沦", None, "mandarin", "", "")
         self.assertNotIn("参考语境", prompt_plain)
+        self.assertIn("不超过30个字", prompt_plain)
+        self.assertNotIn("就算要绕个弯", prompt_plain)
+
+        prompt_c_plain, _ = main.build_prompt("沉沦", None, "cantonese", "", "", quote=TOPIC_QUOTE_PAYLOAD["contextQuote"])
+        self.assertIn("唔超過30字", prompt_c_plain)
+        self.assertNotIn("就算要拗個彎", prompt_c_plain)
 
 
 @unittest.skipUnless(os.getenv("RUN_LIVE_TESTS") == "1", "Set RUN_LIVE_TESTS=1 to hit live Vertex AI")
