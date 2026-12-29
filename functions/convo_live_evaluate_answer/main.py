@@ -24,12 +24,13 @@ ALLOWED_LANGUAGES = ("mandarin", "cantonese")
 VOCAB_CACHE_TTL_SEC = 300
 _vocab_cache = {}  # id(db_client) -> {"at": float, "by_word": dict[str, str]}
 
-# --- Grading LLM: Gemini 3.5 Flash-Lite (Vertex OpenAI-compatible endpoint), the fastest model serving on
-# 2026-10-18 (~0.8s per grade). It replaced Grok, which Vertex stopped serving (grok-4.1-fast 404, then
-# grok-4.20-non-reasoning 503). Grading = assess (fluent, meaningful_usage) + feedback + a natural reply. ---
+# --- Grading & near-match LLM: Gemini Helium (GA 2026-12-18, Vertex OpenAI-compatible endpoint) at
+# reasoning_effort="minimal" (~1.0s per call). Supports minimal thinking, sharper Cantonese/Mandarin
+# judgment than 3.5 Flash-Lite, and generous max_tokens ceiling (unused ceiling costs $0). ---
 _creds, _adc_project = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
 LLM_PROJECT = os.getenv('PROJECT_ID') or _adc_project  # deploy project; no hardcoded id
-GRADE_MODEL = "google/gemini-3.5-flash-lite"
+GRADE_MODEL = "google/gemini-helium"
+GRADE_REASONING_EFFORT = "minimal"
 _LLM_URL = (f"https://aiplatform.googleapis.com/v1/projects/{LLM_PROJECT}"
              "/locations/global/endpoints/openapi/chat/completions")
 
@@ -39,7 +40,8 @@ def _llm_grade(system_prompt: str, user_content: str) -> dict:
     _creds.refresh(google.auth.transport.requests.Request())
     resp = requests.post(_LLM_URL, timeout=60,
         headers={"Authorization": f"Bearer {_creds.token}", "Content-Type": "application/json"},
-        json={"model": GRADE_MODEL, "temperature": 0, "max_tokens": 600,
+        json={"model": GRADE_MODEL, "reasoning_effort": GRADE_REASONING_EFFORT,
+              "temperature": 0, "max_tokens": 1024,
               "response_format": {"type": "json_object"},
               "messages": [{"role": "system", "content": system_prompt},
                            {"role": "user", "content": user_content}]})
@@ -361,7 +363,7 @@ def _llm_near_matches(
         "1) substring or morphological variants (e.g. 完备性 vs 完备, 暴饮 vs 暴饮暴食, 贪污腐败 vs 腐败), "
         "2) Cantonese/Mandarin equivalents or 1-character typos of the same expression, "
         "3) direct near-synonyms with almost the same meaning and usage. "
-        "Exclude unrelated words that merely share characters with a different meaning (e.g. 中立 vs 对立). "
+        "Exclude unrelated words that merely share a character or loose metaphorical overlap with a different meaning or domain (e.g. 中立 vs 对立, 量子纠缠 vs 缠绕). "
         "Return an empty list if nothing is genuinely close. "
         'Return JSON only: {"matches": [{"word": "<exact entry from EXISTING_LIST>", "reason": "<3-6 word English reason>"}]}'
     )
@@ -377,8 +379,9 @@ def _llm_near_matches(
     _creds.refresh(google.auth.transport.requests.Request())
     req_body = {
         "model": GRADE_MODEL,
+        "reasoning_effort": GRADE_REASONING_EFFORT,
         "temperature": 0,
-        "max_tokens": 250,
+        "max_tokens": 1024,
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": system_prompt},
