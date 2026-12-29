@@ -9,6 +9,7 @@ import requests
 import os
 from datetime import datetime, timezone
 import json
+import time
 from google.protobuf.timestamp_pb2 import Timestamp
 
 import srs
@@ -20,6 +21,8 @@ _cached_ext_token = None
 _t2s = opencc.OpenCC("t2s")
 EXTENSION_TOKEN_SECRET = os.getenv("EXTENSION_TOKEN_SECRET", "convo-live-extension-token")
 ALLOWED_LANGUAGES = ("mandarin", "cantonese")
+VOCAB_CACHE_TTL_SEC = 300
+_vocab_cache = {}  # id(db_client) -> {"at": float, "by_word": dict[str, str]}
 
 # --- Grading LLM: Gemini 3.5 Flash-Lite (Vertex OpenAI-compatible endpoint), the fastest model serving on
 # 2026-10-18 (~0.8s per grade). It replaced Grok, which Vertex stopped serving (grok-4.1-fast 404, then
@@ -280,15 +283,180 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _is_edit_distance_one(a: str, b: str) -> bool:
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) == 1
+    shorter, longer = (a, b) if len(a) < len(b) else (b, a)
+    i = j = diffs = 0
+    while i < len(shorter) and j < len(longer):
+        if shorter[i] != longer[j]:
+            diffs += 1
+            if diffs > 1:
+                return False
+            j += 1
+        else:
+            i += 1
+            j += 1
+    return True
+
+
+def lexical_near_candidates(simplified: str, existing_words: list[str], limit: int = 30) -> list[str]:
+    """Fast deterministic pass (<1ms) so substrings, overlaps, and 1-char typos are never missed."""
+    subs, typos, overlaps = [], [], []
+    seen = set()
+    new_chars = set(simplified)
+    for ex in existing_words:
+        if not ex or ex == simplified or ex in seen:
+            continue
+        is_sub = (len(ex) >= 2 and ex in simplified) or (len(simplified) >= 2 and simplified in ex)
+        if is_sub:
+            seen.add(ex)
+            subs.append(ex)
+            continue
+        is_typo = len(ex) >= 3 and len(simplified) >= 3 and _is_edit_distance_one(ex, simplified)
+        if is_typo:
+            seen.add(ex)
+            typos.append(ex)
+            continue
+        is_overlap = len(ex) >= 2 and len(simplified) >= 2 and len(set(ex) & new_chars) >= 2
+        if is_overlap:
+            seen.add(ex)
+            overlaps.append(ex)
+    return (subs + typos + overlaps)[:limit]
+
+
+def _load_vocab_index(db_client) -> dict[str, str]:
+    key = id(db_client)
+    now_m = time.monotonic()
+    cached = _vocab_cache.get(key)
+    if cached and (now_m - cached["at"]) < VOCAB_CACHE_TTL_SEC:
+        return cached["by_word"]
+
+    by_word = {}
+    vocab_col = db_client.collection("vocabulary")
+    stream = vocab_col.select(["simplified"]).stream()
+    for snap in stream:
+        data = snap.to_dict() or {}
+        w = str(data.get("simplified") or "").strip()
+        if w and w not in by_word:
+            by_word[w] = snap.id
+    _vocab_cache[key] = {"at": now_m, "by_word": by_word}
+    return by_word
+
+
+def _llm_near_matches(
+    simplified: str,
+    lex_candidates: list[str],
+    existing_words: list[str],
+    sentence: str = "",
+    language: str = "",
+) -> list[dict]:
+    system_prompt = (
+        "You check a learner's Chinese vocabulary list for near-duplicates before adding a new word or phrase. "
+        "You receive NEW_WORD, optional CONTEXT, LEXICAL_CANDIDATES (overlapping entries already found in the list), "
+        "and EXISTING_LIST (space-separated Simplified Chinese entries). "
+        "Return up to 3 entries copied verbatim from EXISTING_LIST that are genuinely close to NEW_WORD: "
+        "1) substring or morphological variants (e.g. 完备性 vs 完备, 暴饮 vs 暴饮暴食, 贪污腐败 vs 腐败), "
+        "2) Cantonese/Mandarin equivalents or 1-character typos of the same expression, "
+        "3) direct near-synonyms with almost the same meaning and usage. "
+        "Exclude unrelated words that merely share characters with a different meaning (e.g. 中立 vs 对立). "
+        "Return an empty list if nothing is genuinely close. "
+        'Return JSON only: {"matches": [{"word": "<exact entry from EXISTING_LIST>", "reason": "<3-6 word English reason>"}]}'
+    )
+    user_lines = [f"NEW_WORD: {simplified}"]
+    if language:
+        user_lines.append(f"LANGUAGE: {language}")
+    if sentence:
+        user_lines.append(f"CONTEXT_SENTENCE: {sentence}")
+    user_lines.append(f"LEXICAL_CANDIDATES: {json.dumps(lex_candidates, ensure_ascii=False)}")
+    user_lines.append("EXISTING_LIST:\n" + " ".join(existing_words))
+    user_content = "\n".join(user_lines)
+
+    _creds.refresh(google.auth.transport.requests.Request())
+    req_body = {
+        "model": GRADE_MODEL,
+        "temperature": 0,
+        "max_tokens": 250,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+    }
+    print(f"near_match request ({GRADE_MODEL}): word={simplified} lex={lex_candidates} total_existing={len(existing_words)}")
+    resp = requests.post(
+        _LLM_URL,
+        timeout=30,
+        headers={"Authorization": f"Bearer {_creds.token}", "Content-Type": "application/json"},
+        json=req_body,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"{GRADE_MODEL} returned {resp.status_code}: {resp.text}")
+    raw_content = resp.json()["choices"][0]["message"]["content"]
+    print(f"near_match response ({GRADE_MODEL}): {raw_content}")
+    parsed = json.loads(raw_content)
+    return parsed.get("matches") if isinstance(parsed, dict) and isinstance(parsed.get("matches"), list) else []
+
+
+def find_near_matches(db_client, simplified: str, sentence: str = "", language: str = "") -> list[dict]:
+    by_word = _load_vocab_index(db_client)
+    existing_words = [w for w in by_word.keys() if w != simplified]
+    if not existing_words:
+        return []
+    lex = lexical_near_candidates(simplified, existing_words)
+    raw_matches = _llm_near_matches(simplified, lex, existing_words, sentence=sentence, language=language)
+    out = []
+    seen = set()
+    for item in raw_matches:
+        if not isinstance(item, dict):
+            continue
+        w = str(item.get("word") or "").strip()
+        if not w or w == simplified or w in seen or w not in by_word:
+            continue
+        seen.add(w)
+        reason = str(item.get("reason") or "").strip()[:80]
+        out.append({"id": by_word[w], "simplified": w, "reason": reason})
+        if len(out) >= 3:
+            break
+    return out
+
+
+def _apply_existing_update(vocab_col, doc_id: str, existing_data: dict, language: str, now: datetime, source_entry: dict, sentence: str, translation: str, source_url: str, source_title: str) -> None:
+    cap = language.capitalize()
+    next_review_field = f"nextReview{cap}"
+    srs_field = f"srs{cap}"
+    mastered_field = f"mastered_{language}"
+    source_field = f"source{cap}"
+
+    existing_card = existing_data.get(srs_field)
+    update = {
+        next_review_field: now,
+        srs_field: srs.learning_card(existing_card if isinstance(existing_card, dict) else None),
+        mastered_field: False,
+    }
+    if sentence:
+        update[language] = sentence
+        update[source_field] = source_entry
+    elif source_url or source_title or translation:
+        prev_src = dict(existing_data.get(source_field) or {})
+        prev_src.update({k: v for k, v in source_entry.items() if v})
+        update[source_field] = prev_src
+    vocab_col.document(doc_id).update(update)
+
+
 def upsert_vocab(db_client, payload: dict, now: datetime) -> dict:
     raw_word = str(payload.get("word") or "").strip()
     language = str(payload.get("language") or "").strip().lower()
-    if not raw_word or len(raw_word) > 32:
+    target_doc_id = str(payload.get("targetDocId") or "").strip()
+    force = bool(payload.get("force", False))
+
+    if not target_doc_id and (not raw_word or len(raw_word) > 32):
         raise ValueError("word is required (1-32 chars)")
     if language not in ALLOWED_LANGUAGES:
         raise ValueError("language must be 'mandarin' or 'cantonese'")
 
-    simplified = _t2s.convert(raw_word)
     sentence = str(payload.get("sentence") or "").strip()[:500]
     translation = str(payload.get("translation") or "").strip()[:500]
     source_url = str(payload.get("sourceUrl") or "").strip()[:1000]
@@ -309,24 +477,37 @@ def upsert_vocab(db_client, payload: dict, now: datetime) -> dict:
     }
 
     vocab_col = db_client.collection("vocabulary")
-    existing_snap = next(vocab_col.where("simplified", "==", simplified).limit(1).stream(), None)
 
+    # 1. Explicit update of a chosen near-match document
+    if target_doc_id:
+        snap = vocab_col.document(target_doc_id).get()
+        if not snap.exists:
+            raise ValueError("target document not found")
+        existing_data = snap.to_dict() or {}
+        _apply_existing_update(
+            vocab_col, snap.id, existing_data, language, now,
+            source_entry, sentence, translation, source_url, source_title,
+        )
+        return {
+            "success": True,
+            "id": snap.id,
+            "simplified": str(existing_data.get("simplified") or _t2s.convert(raw_word)),
+            "language": language,
+            "created": False,
+            "updatedExisting": True,
+            "nextReview": _ts(now),
+        }
+
+    simplified = _t2s.convert(raw_word)
+
+    # 2. Exact match after Traditional -> Simplified normalization
+    existing_snap = next(vocab_col.where("simplified", "==", simplified).limit(1).stream(), None)
     if existing_snap is not None:
         existing_data = existing_snap.to_dict() or {}
-        existing_card = existing_data.get(srs_field)
-        update = {
-            next_review_field: now,
-            srs_field: srs.learning_card(existing_card if isinstance(existing_card, dict) else None),
-            mastered_field: False,
-        }
-        if sentence:
-            update[language] = sentence
-            update[source_field] = source_entry
-        elif source_url or source_title or translation:
-            prev_src = dict(existing_data.get(source_field) or {})
-            prev_src.update({k: v for k, v in source_entry.items() if v})
-            update[source_field] = prev_src
-        vocab_col.document(existing_snap.id).update(update)
+        _apply_existing_update(
+            vocab_col, existing_snap.id, existing_data, language, now,
+            source_entry, sentence, translation, source_url, source_title,
+        )
         return {
             "success": True,
             "id": existing_snap.id,
@@ -336,6 +517,20 @@ def upsert_vocab(db_client, payload: dict, now: datetime) -> dict:
             "nextReview": _ts(now),
         }
 
+    # 3. Near-match check before creating a new document (unless force=True)
+    if not force:
+        matches = find_near_matches(db_client, simplified, sentence=sentence, language=language)
+        if matches:
+            return {
+                "success": True,
+                "needsConfirm": True,
+                "created": False,
+                "simplified": simplified,
+                "language": language,
+                "matches": matches,
+            }
+
+    # 4. Create new document
     doc_ref = vocab_col.document()
     new_doc = {
         "simplified": simplified,
@@ -349,6 +544,9 @@ def upsert_vocab(db_client, payload: dict, now: datetime) -> dict:
     if sentence or source_url or source_title or translation:
         new_doc[source_field] = source_entry
     doc_ref.set(new_doc)
+    cached = _vocab_cache.get(id(db_client))
+    if cached is not None:
+        cached["by_word"][simplified] = doc_ref.id
     return {
         "success": True,
         "id": doc_ref.id,
